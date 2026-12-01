@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-30T16:22:35+00:00",
+  "generated_at": "2026-12-01T23:32:03+00:00",
   "known_incompatible": [],
   "latest_validated": "2.0.0",
   "schema": 1,
@@ -11,12 +11,12 @@
       "validated_at": "2026-09-21T10:29:50+00:00"
     },
     "2.0.0": {
-      "ffmpeg_version": "8.1.3",
+      "ffmpeg_version": "8.1.4",
       "sha256": {
         "makemkv-bin-2.0.0.tar.gz": "f1265e74875a186efdfbbbec7459a64e969033515e53cbc4d805f0a374f0a124",
         "makemkv-oss-2.0.0.tar.gz": "435316b2d219eb48c880526557addd076b5f5e6de5171424c7651f9cac95b161"
       },
-      "validated_at": "2026-09-23T09:46:05+00:00"
+      "validated_at": "2026-12-01T23:31:50+00:00"
     }
   }
 }
