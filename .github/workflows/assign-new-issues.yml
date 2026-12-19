@@ -1,0 +1,26 @@
+# Assign every new (and reopened) issue to the maintainer, so each one produces
+# an "assigned to you" notification without relying on anyone's watch settings.
+#
+# Uses the built-in GITHUB_TOKEN on purpose: GitHub does not notify you about
+# an assignment you made yourself, and PIPELINE_TOKEN acts as the maintainer.
+# The bot assigning is what makes the notification arrive.
+name: Assign new issues
+
+on:
+  issues:
+    types: [opened, reopened]
+
+permissions:
+  issues: write
+
+jobs:
+  assign:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Assign to the maintainer
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          ASSIGNEE: acrossthesnow
+        run: gh issue edit "$NUMBER" -R "$REPO" --add-assignee "$ASSIGNEE"
