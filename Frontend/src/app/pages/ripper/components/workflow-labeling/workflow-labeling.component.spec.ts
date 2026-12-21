@@ -216,6 +216,19 @@ describe('WorkflowLabelingComponent', () => {
     expect(metadataSvc.createReleaseForDisc).not.toHaveBeenCalled();
   });
 
+  it('onBoxsetCleared leaves the boxset\'s release too, so the save cannot move it (#943)', () => {
+    fixture.detectChanges();
+    component.onBoxsetCleared();
+    expect(workflowSvc.applyMetadataSelectionToActiveContext).toHaveBeenCalledWith({
+      boxsetId: null,
+      boxsetSlug: null,
+      releaseId: null,
+      releaseSlug: null,
+      releaseName: null,
+      releaseYear: null,
+    });
+  });
+
   it('onBoxsetSelected creates release and linkBoxsetToContext when none exists', () => {
     const ctx = {
       ...minimalContext,

@@ -35,6 +35,9 @@ REQUEST_TIMEOUT_SECONDS = 5
 CACHE_TTL_SECONDS = 6 * 3600
 
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+# A release candidate's own version ("1.8.1-rc.1", #953). Only the running
+# version may carry a suffix: /releases/latest never returns a prerelease.
+_PRERELEASE_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)-[0-9A-Za-z.-]+$")
 
 # In-process cache: {"checked_at_monotonic": float, "result": dict}
 _cache: Dict[str, Any] = {"checked_at_monotonic": 0.0, "result": None}
@@ -50,6 +53,21 @@ def _parse_semver(value: Optional[str]) -> Optional[Tuple[int, int, int]]:
     if not m:
         return None
     return tuple(int(g) for g in m.groups())  # type: ignore[return-value]
+
+
+def _parse_running_version(value: Optional[str]) -> Tuple[Optional[Tuple[int, int, int]], bool]:
+    """``(version, is_prerelease)`` for the running build.
+
+    A release candidate is older than the final release of the same number,
+    so someone testing 1.8.1-rc.1 is told when 1.8.1 ships (#953).
+    """
+    final = _parse_semver(value)
+    if final is not None:
+        return final, False
+    m = _PRERELEASE_RE.match((value or "").strip())
+    if not m:
+        return None, False
+    return tuple(int(g) for g in m.groups()), True  # type: ignore[return-value]
 
 
 def reset_cache() -> None:
@@ -89,7 +107,7 @@ def get_update_status(force: bool = False) -> Dict[str, Any]:
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }
 
-    current_tuple = _parse_semver(current)
+    current_tuple, current_is_prerelease = _parse_running_version(current)
     if current_tuple is None:
         # Dev / unstamped build: never phone out, never nag.
         _cache["checked_at_monotonic"] = now
@@ -111,7 +129,9 @@ def get_update_status(force: bool = False) -> Dict[str, Any]:
             result["release_url"] = data.get("html_url")
             result["release_name"] = data.get("name")
             result["published_at"] = data.get("published_at")
-            result["update_available"] = latest_tuple > current_tuple
+            result["update_available"] = latest_tuple > current_tuple or (
+                current_is_prerelease and latest_tuple == current_tuple
+            )
     except Exception as exc:  # noqa: BLE001 — degrade to "no info", never raise
         logger.debug("update check failed (degrading to no-info): %s", exc)
 

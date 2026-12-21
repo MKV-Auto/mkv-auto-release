@@ -1,6 +1,7 @@
 """
 Tests for udev change vs physical reinsert: weak media noise, busy gate, scan single-flight.
 """
+import os
 import stat
 from unittest.mock import MagicMock, Mock, patch
 
@@ -23,23 +24,45 @@ def _reset_slot_state():
     reset_disc_slot_state_for_tests()
 
 
-@pytest.fixture
-def optical_change_inserts(monkeypatch):
-    """Make the udev 'change' branch treat the device as media-present (insert).
+_FAKE_FD = 7_000_007
 
-    Lambdas accept **kwargs so that incidental calls from pytest internals
-    (e.g. pathlib.Path.stat with follow_symlinks=) during failure-report
-    construction don't blow up the session.
+
+def _is_optical(path) -> bool:
+    return isinstance(path, (str, bytes, os.PathLike)) and os.fsdecode(path).startswith("/dev/sr")
+
+
+def _fake_optical_device(monkeypatch, *, open_fails: bool):
+    """Make /dev/srN look like a block device, and nothing else.
+
+    Only optical device paths are faked; every other call reaches the real
+    function. Replacing os.stat for all paths broke the whole session under
+    pytest 9.2: building a failure report for an (expected) xfail reads source
+    files through linecache, which got the fake stat object and crashed.
     """
-    monkeypatch.setattr("os.path.exists", lambda _p, **_kw: True)
+    real_exists, real_stat, real_open = os.path.exists, os.stat, os.open
+    real_read, real_close = os.read, os.close
 
     class St:
         st_mode = stat.S_IFBLK
 
-    monkeypatch.setattr("os.stat", lambda _p, **_kw: St())
-    monkeypatch.setattr("os.open", lambda *_a, **_k: 7)
-    monkeypatch.setattr("os.read", lambda _fd, _n, **_kw: b" ")
-    monkeypatch.setattr("os.close", lambda _fd, **_kw: None)
+    def _open(path, *a, **k):
+        if not _is_optical(path):
+            return real_open(path, *a, **k)
+        if open_fails:
+            raise OSError(123, "No medium found")
+        return _FAKE_FD
+
+    monkeypatch.setattr("os.path.exists", lambda p, **kw: True if _is_optical(p) else real_exists(p, **kw))
+    monkeypatch.setattr("os.stat", lambda p, *a, **kw: St() if _is_optical(p) else real_stat(p, *a, **kw))
+    monkeypatch.setattr("os.open", _open)
+    monkeypatch.setattr("os.read", lambda fd, n, **kw: b" " if fd == _FAKE_FD else real_read(fd, n, **kw))
+    monkeypatch.setattr("os.close", lambda fd, **kw: None if fd == _FAKE_FD else real_close(fd, **kw))
+
+
+@pytest.fixture
+def optical_change_inserts(monkeypatch):
+    """Make the udev 'change' branch treat the device as media-present (insert)."""
+    _fake_optical_device(monkeypatch, open_fails=False)
 
 
 def test_try_begin_insert_scan_single_flight():
@@ -161,16 +184,7 @@ def test_handle_disc_eject_marks_slot_absent():
 @pytest.fixture
 def optical_change_probe_fails(monkeypatch):
     """Every physical-presence probe fails: open() raises, blkid/blockdev say no media."""
-    monkeypatch.setattr("os.path.exists", lambda _p, **_kw: True)
-
-    class St:
-        st_mode = stat.S_IFBLK
-
-    def _open_fails(*_a, **_k):
-        raise OSError(123, "No medium found")
-
-    monkeypatch.setattr("os.stat", lambda _p, **_kw: St())
-    monkeypatch.setattr("os.open", _open_fails)
+    _fake_optical_device(monkeypatch, open_fails=True)
     monkeypatch.setattr("subprocess.run", lambda *_a, **_k: Mock(returncode=2, stdout=""))
 
 

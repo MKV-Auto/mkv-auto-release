@@ -12,6 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-21
+
+### Added
+
+- **Skip short titles when a disc is scanned.** A new Copy Settings field, "Minimum title length (seconds)", sets how short a title can be before it's left out of the scan, the copy and the previews. Some extras discs carry hundreds of clips under a second long, and previewing them all can exhaust a small server's memory. The default stays 0, which lists every title; MakeMKV's own default is 120. You can also set it with `MKVAUTO_MIN_TITLE_LENGTH`. A change applies to the next scan: a disc that's already scanned keeps the length it was scanned with.
+
+### Fixed
+
+- **Choosing titles to copy could copy the wrong ones when `MKVAUTO_MIN_TITLE_LENGTH` was set.** The scan skipped short titles but the per-title copy didn't, and MakeMKV numbers titles after skipping, so the same number could point at a different title. Every copy and rescan now uses the length the disc was scanned with.
+- **Changing a disc's boxset no longer takes other discs out of the boxset.** Clicking Change on the Boxset step moved the boxset's release out of the boxset instead of just unlinking this disc, so every other disc on that release left the boxset too, and the old boxset then reappeared on the card. Now Change unlinks only this disc and leaves the boxset and its other discs alone.
+- **Jobs could get stuck in the post-process queue and never leave it.** A job could be sent to post-process two or three times at once. One run finished and moved the files, and the others waited forever for files that were gone, taking up post-process workers and coming back after every restart. Each job now runs post-process once, a repeat request is ignored, and a run that finds its files already gone stops instead of waiting.
+- **A long post-process is no longer marked failed while it is still running.** A job that spent more than about 40 minutes checking large files was treated as stuck and failed, even though it was working. MKV-Auto now checks whether the job is actually being worked on before stepping in.
+- **A post-process interrupted partway can be resumed.** If the container stopped after some of a disc's files had been moved, the job could not finish and the disc had to be ripped again. Resume now recognises the files that were already moved, checks them against the rip, and carries on with the rest.
+- **A stopped copy no longer leaves a partial file under the final name.** Files copied to another drive or share are written under a temporary `.part` name until complete.
+
 ## [1.8.0] - 2026-10-22
 
 ### Added

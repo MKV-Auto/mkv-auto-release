@@ -46,12 +46,18 @@ def wait_ripped_mkvs_quiescent(
     rel_paths: Sequence[str],
     *,
     log_fn: Callable[[str], None] | None = None,
+    files_must_exist: bool = False,
 ) -> None:
     """
     Block until every listed relative MKV exists, is non-empty, and file sizes do not
     increase for ``MKVAUTO_RIP_QUIESCENCE_STABLE_SECONDS`` (default **15**).
 
     (Incomplete-rip waiting still uses ``MKVAUTO_RIP_SHORT_*`` in rip_verification_impl.)
+
+    ``files_must_exist`` is for callers that run after the rip was verified
+    (post-process): there a listed file that is missing, or that disappears
+    while we wait, will never come back — another task moved it — so raise
+    ``RuntimeError`` at once instead of waiting forever (#949).
     """
     rels = sorted({str(r).replace("\\", "/") for r in rel_paths if r})
     if not rels:
@@ -79,9 +85,23 @@ def wait_ripped_mkvs_quiescent(
                 snap[rel] = -1
         return snap
 
+    if files_must_exist:
+        missing = [r for r, size in _snapshot().items() if size < 0]
+        if missing:
+            raise RuntimeError(
+                f"Raw MKV file(s) missing under {rip_root}: {', '.join(missing)}"
+            )
+
     while True:
         time.sleep(wait_interval_sec)
         cur = _snapshot()
+        if files_must_exist:
+            vanished = [r for r in rels if cur.get(r, -1) < 0]
+            if vanished:
+                raise RuntimeError(
+                    f"Raw MKV file(s) disappeared while waiting under {rip_root}: "
+                    f"{', '.join(vanished)}"
+                )
         all_ok = all(cur.get(r, -1) > 0 for r in rels)
         if not all_ok:
             prev_sizes = cur

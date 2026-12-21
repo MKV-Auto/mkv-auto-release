@@ -658,6 +658,31 @@ def _strip_stale_release_hints_on_movie_switch(disc, lp: Dict[str, Any], db: Ses
     lp["release_id"] = None
 
 
+def _unlink_disc_from_release(disc, lp: Dict[str, Any], db: Session) -> None:
+    """Take the disc off its release and delete the release if nothing else uses it.
+
+    The release row itself is never edited: other discs may share it.
+    """
+    old_release_id = disc.release_id
+    disc.release_id = None
+    if old_release_id:
+        from api.crud import sync_disc_label_draft_with_release
+
+        sync_disc_label_draft_with_release(disc, None)
+        _reapply_label_draft_link_hints_from_lp(disc, lp)
+    db.flush()  # So cleanup_orphaned_release sees the disc as unlinked
+    if old_release_id:
+        old_release = (
+            db.query(db_models.Release)
+            .filter(db_models.Release.id == old_release_id)
+            .first()
+        )
+        if old_release:
+            from api.crud import cleanup_orphaned_release
+
+            cleanup_orphaned_release(db, old_release)
+
+
 def _apply_label_to_records(disc, lp: Dict[str, Any], db: Session) -> None:
     """Persist label data onto release/disc/track records (record-first)."""
     rel = getattr(disc, "release", None)
@@ -704,25 +729,8 @@ def _apply_label_to_records(disc, lp: Dict[str, Any], db: Session) -> None:
     # from GET workflow-context; do not call sync_disc_label_draft_with_release(disc, None) or we wipe
     # label_draft boxset_id / other hints the save path just persisted.
     if "release_id" in lp and (lp.get("release_id") is None or lp.get("release_id") == ""):
-        old_release_id = disc.release_id
-        disc.release_id = None
+        _unlink_disc_from_release(disc, lp, db)
         rel = None
-        if old_release_id:
-            from api.crud import sync_disc_label_draft_with_release
-
-            sync_disc_label_draft_with_release(disc, None)
-            _reapply_label_draft_link_hints_from_lp(disc, lp)
-        db.flush()  # So cleanup_orphaned_release sees the disc as unlinked
-        if old_release_id:
-            old_release = (
-                db.query(db_models.Release)
-                .filter(db_models.Release.id == old_release_id)
-                .first()
-            )
-            if old_release:
-                from api.crud import cleanup_orphaned_release
-
-                cleanup_orphaned_release(db, old_release)
     elif lp.get("release_id"):
         # (B) Assign (or reassign) release: link disc to selected release; cleanup previous if orphaned.
         release_id = lp.get("release_id")
@@ -754,6 +762,24 @@ def _apply_label_to_records(disc, lp: Dict[str, Any], db: Session) -> None:
     elif not rel and not disc.release_id:
         # No release_id in payload and disc has no release: do not create, do not assign
         pass
+
+    # (C) Leaving a boxset (#943). The boxset step's "Change" sends
+    # boxset_id=null (or another boxset) while release_id still names the
+    # boxset's release. That release belongs to the boxset and is shared by
+    # every disc on it, so leaving means unlinking THIS disc from it, never
+    # moving the release: prod lost a 19-disc Clone Wars release from its
+    # boxset to one Change click.
+    if rel is not None and "boxset_id" in lp and getattr(rel, "boxset_id", None):
+        if str(lp.get("boxset_id") or "") != str(rel.boxset_id):
+            old_boxset_id = rel.boxset_id
+            lp["release_id"] = None  # the form still names the boxset's release
+            _unlink_disc_from_release(disc, lp, db)
+            rel = None
+            old_boxset = db.query(db_models.Boxset).filter(db_models.Boxset.id == old_boxset_id).first()
+            if old_boxset:
+                from api.crud import cleanup_orphaned_boxset
+
+                cleanup_orphaned_boxset(db, old_boxset)
 
     if rel:
         rel.type = lp.get("group_type") or rel.type
@@ -800,19 +826,9 @@ def _apply_label_to_records(disc, lp: Dict[str, Any], db: Session) -> None:
         if lp.get("release_year") is not None:
             rel.release_year = lp.get("release_year")
         
-        # Update boxset_id if provided; when clearing, cleanup orphaned boxset if it has no other releases
-        if "boxset_id" in lp:
-            old_boxset_id = getattr(rel, "boxset_id", None)
-            rel.boxset_id = lp.get("boxset_id") if lp.get("boxset_id") else None
-            if old_boxset_id and not rel.boxset_id:
-                old_boxset = (
-                    db.query(db_models.Boxset)
-                    .filter(db_models.Boxset.id == old_boxset_id)
-                    .first()
-                )
-                if old_boxset:
-                    from api.crud import cleanup_orphaned_boxset
-                    cleanup_orphaned_boxset(db, old_boxset)
+        # A standalone release may gain a boxset here; leaving one is (C) above.
+        if lp.get("boxset_id") and not getattr(rel, "boxset_id", None):
+            rel.boxset_id = lp.get("boxset_id")
         
         # Update release.movie_id: movie_id / film_id win over tmdb_id when present (stale labelForm.tmdb_id
         # must not override the chosen movie). Use tmdb_id only for DiscDB/TMDB bootstrap when no UUID yet.
@@ -1277,6 +1293,36 @@ def _build_job_status(job, job_created: bool | None = None) -> JobStatus:
     )
 
 
+# A prep task that holds the lock but has written nothing for this long is
+# treated as hung after all, so the job surfaces as failed instead of sitting
+# forever. Well beyond any real prep (the slowest seen is under an hour).
+STALE_POSTPROCESS_HELD_TIMEOUT_SECONDS = 6 * 3600
+
+
+def _prep_task_is_working(job: Any) -> bool:
+    """True when a live ``start_transfer`` task holds this job's prep lock (#949)."""
+    try:
+        from core.disc_locks import OPERATION_PREP, is_job_lock_held
+
+        if not is_job_lock_held(str(job.id), OPERATION_PREP):
+            return False
+    except Exception as exc:  # noqa: BLE001 - a failed probe must not hide a stuck job
+        log.debug("Job %s: prep lock probe failed (%s); treating as not held", getattr(job, "id", None), exc)
+        return False
+    updated_at = getattr(job, "updated_at", None)
+    if isinstance(updated_at, datetime.datetime):
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=datetime.timezone.utc)
+        idle = (datetime.datetime.now(datetime.timezone.utc) - updated_at).total_seconds()
+        if idle > STALE_POSTPROCESS_HELD_TIMEOUT_SECONDS:
+            log.warning(
+                "Job %s: prep task holds its lock but has written nothing for %ds; treating as hung",
+                job.id, int(idle),
+            )
+            return False
+    return True
+
+
 def _cleanup_stale_jobs(
     db: Session,
     disc_hash: Optional[str] = None,
@@ -1484,6 +1530,11 @@ def _cleanup_stale_jobs(
                 # Unexpected error - log but still consider stale
                 log.warning("Unexpected error verifying job %s with drive manager state: %s - marking as stale", job.id, exc)
 
+        # A job past its rip whose prep task holds the lock is working (#949).
+        if getattr(job, "rip_state", None) in ("completed", "skipped") and _prep_task_is_working(job):
+            log.info("Job %s stale candidate skipped: prep task holds the job lock", job.id)
+            continue
+
         # Hung-rip detection is owned by the worker (RIP_OUTPUT_STALL_SECONDS on makemkv stdout / log tail).
         # Do not fail a rip as "no DB progress" while the subprocess or Celery task is clearly active.
         celery_tid = getattr(job, "celery_task_id", None)
@@ -1544,6 +1595,13 @@ def _cleanup_stale_jobs(
         )
         .all()
     )
+    # "No updates for 10 minutes" is not "stuck": hashing a large rip writes
+    # nothing to the job row for half an hour. This check used to re-enqueue
+    # such a job every 10 minutes and, after three tries, mark it failed while
+    # it was still running (#949, mkv-auto-release#15). A task that is working
+    # holds the job's prep lock, and the lock dies with its process, so a held
+    # lock means leave the job alone.
+    stuck_postprocess = [j for j in stuck_postprocess if not _prep_task_is_working(j)]
     stuck_postprocess_ids: set[str] = {str(j.id) for j in stuck_postprocess}
     
     # Note: We no longer auto-enqueue post-process after finalize.
@@ -5588,7 +5646,7 @@ def resume_job(job_id: str, db: Session = Depends(get_db)):
     try:
         from core.stage_gatekeeper import request_pipeline_start
         admission = request_pipeline_start(
-            db, job, "resume postprocess requested", error_reason=None
+            db, job, "resume postprocess requested", recovery=True, error_reason=None
         )
     except StateViolation as exc:
         raise HTTPException(409, detail=str(exc)) from exc

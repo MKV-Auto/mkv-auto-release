@@ -97,6 +97,7 @@ and anything rebuilt from a config file.
 | `MKVAUTO_EJECT_AFTER_COPY` | `eject_after_copy` | eject as soon as the copy is done and checked |
 | `MKVAUTO_EJECT_ON_RESTART` | `eject_on_restart` | |
 | `MKVAUTO_FAILED_RIP_RETENTION_DAYS` | `failed_rip_retention_days` | days a failed copy's files are kept (default 7; 0 keeps them until you dismiss the card) |
+| `MKVAUTO_MIN_TITLE_LENGTH` | `makemkv_min_title_length` | seconds; shorter titles aren't listed, copied or previewed (default 0 lists every title; MakeMKV's own default is 120) |
 | `MKVAUTO_PATH_TEMPLATE_MOVIE` | `path_template_movie` | |
 | `MKVAUTO_PATH_TEMPLATE_SERIES` | `path_template_series` | |
 | `MKVAUTO_PREVIEW_DURATION_SECONDS` | `preview_duration_seconds` | |

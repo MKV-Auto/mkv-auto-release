@@ -953,6 +953,7 @@ describe('SettingsPageComponent (#911 eject when the copy finishes)', () => {
     spy = makeSystemServiceSpy();
     spy.getDiscdbLookupConfig.and.returnValue(of({
       discdb_miss_workflow_with_prefill: true, eject_after_copy: false, failed_rip_retention_days: 7,
+      makemkv_min_title_length: 0,
     }));
     spy.saveDiscdbLookupConfig.and.callFake((cfg: any) => of(cfg));
     spy.saveAutoRipConfig.and.callFake((cfg: any) => of(cfg));
@@ -1009,5 +1010,27 @@ describe('SettingsPageComponent (#911 eject when the copy finishes)', () => {
     component.discDbLookup.failed_rip_retention_days = null as unknown as number;   // emptied field
     component.saveDiscDbLookupConfig();
     expect((spy.saveDiscdbLookupConfig.calls.mostRecent().args[0] as any).failed_rip_retention_days).toBe(7);
+  });
+
+  it('saves the minimum title length, clamping bad input (mkv-auto-release#17)', () => {
+    const input = fixture.nativeElement.querySelector('[data-testid="makemkv-min-title-length"]') as HTMLInputElement;
+    expect(input).toBeTruthy();
+    const saved = () => (spy.saveDiscdbLookupConfig.calls.mostRecent().args[0] as any).makemkv_min_title_length;
+
+    component.discDbLookup.makemkv_min_title_length = 120;
+    component.saveDiscDbLookupConfig();
+    expect(saved()).toBe(120);
+
+    component.discDbLookup.makemkv_min_title_length = -5;
+    component.saveDiscDbLookupConfig();
+    expect(saved()).toBe(0);
+
+    component.discDbLookup.makemkv_min_title_length = 99999;
+    component.saveDiscDbLookupConfig();
+    expect(saved()).toBe(3600);
+
+    component.discDbLookup.makemkv_min_title_length = null as unknown as number;   // emptied field
+    component.saveDiscDbLookupConfig();
+    expect(saved()).toBe(0);
   });
 });

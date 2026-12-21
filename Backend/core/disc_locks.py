@@ -270,6 +270,50 @@ def acquire_operation_lock(
         return None
 
 
+# Per-job operation (not per-drive): the post-rip prep task.
+OPERATION_PREP = "prep"
+
+
+def _job_lock_path(job_id: str, operation_type: str) -> Path:
+    return get_mkvauto_tmp() / "job_locks" / f"{_sanitize_lock_key(str(job_id))}.{operation_type}.lock"
+
+
+def try_acquire_job_lock(
+    job_id: str, operation_type: str, timeout: float = 0
+) -> Optional[FileLock]:
+    """Take a per-job lock; ``None`` if another process still holds it after ``timeout``.
+
+    The OS releases the lock when the holding process exits, so a worker
+    that dies mid-task never strands the job (#949). A task that means to
+    do the work should pass a small ``timeout``: :func:`is_job_lock_held`
+    takes the lock for an instant to probe it, and a zero-wait attempt
+    landing in that instant would wrongly conclude another task has the job.
+    """
+    path = _job_lock_path(job_id, operation_type)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(path, timeout=timeout)
+    try:
+        lock.acquire()
+        return lock
+    except Timeout:
+        return None
+
+
+def is_job_lock_held(job_id: str, operation_type: str) -> bool:
+    """True when a live process holds the per-job lock (#949).
+
+    Lets the API's health check tell a task that is working from one that is
+    gone: the lock dies with its process. Never creates the lock file.
+    """
+    if not _job_lock_path(job_id, operation_type).exists():
+        return False
+    lock = try_acquire_job_lock(job_id, operation_type)
+    if lock is None:
+        return True
+    release_operation_lock(lock)
+    return False
+
+
 def release_operation_lock(lock: Optional[FileLock]) -> None:
     """
     Release an operation lock.

@@ -99,3 +99,27 @@ def test_force_bypasses_cache():
         update_checker.get_update_status()
         update_checker.get_update_status(force=True)
     assert mock_get.call_count == 2
+
+
+# ── release candidates (#953) ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize("latest,expected", [
+    ("v1.8.0", False),   # the RC is ahead of the last release
+    ("v1.8.1", True),    # its own final has shipped
+    ("v1.9.0", True),
+])
+def test_a_release_candidate_is_older_than_its_final(monkeypatch, latest, expected):
+    monkeypatch.setenv("MKVAUTO_VERSION", "1.8.1-rc.1")
+    with patch.object(update_checker.requests, "get", return_value=_gh_response(latest)):
+        status = update_checker.get_update_status()
+    assert status["current_version"] == "1.8.1-rc.1"
+    assert status["update_available"] is expected
+
+
+def test_a_prerelease_tag_from_github_is_still_ignored():
+    """/releases/latest never returns one; if it did, don't offer it."""
+    with patch.object(update_checker.requests, "get", return_value=_gh_response("v1.0.2-rc.1")):
+        status = update_checker.get_update_status()
+    assert status["update_available"] is False
+    assert status["latest_version"] is None

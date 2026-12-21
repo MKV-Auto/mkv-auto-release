@@ -3,12 +3,18 @@
 # dispatch (retry a failed publish without re-tagging). NOT on push to main:
 # main also receives non-release commits (e.g. site/progress.json updates),
 # which must not rebuild and republish :latest.
+#
+# Release candidates: a tag rc-<version> (e.g. rc-1.8.1-rc.1) builds and pushes
+# ONLY :<version>. A candidate never becomes :latest. The same holds for any
+# v-tag whose version carries a pre-release suffix, in case one is ever pushed
+# by hand: the v*.*.* pattern matches v1.8.1-rc.1 too.
 name: Build and push to GHCR
 
 on:
   push:
     tags:
       - 'v*.*.*'
+      - 'rc-*'
   workflow_dispatch:
 
 jobs:
@@ -26,13 +32,27 @@ jobs:
       - name: Get version and image name
         id: version
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+          PRERELEASE=false
+          if [[ "$GITHUB_REF" == refs/tags/rc-* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/rc-}"
+            PRERELEASE=true
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+            if [[ "$VERSION" == *-* ]]; then PRERELEASE=true; fi
           else
-            echo "VERSION=latest" >> $GITHUB_OUTPUT
+            VERSION=latest
           fi
           # Docker references must be lowercase; github.repository preserves org case (MKV-Auto)
-          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> $GITHUB_OUTPUT
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "VERSION=${VERSION}" >> $GITHUB_OUTPUT
+          echo "IMAGE=${IMAGE}" >> $GITHUB_OUTPUT
+          {
+            echo "TAGS<<__TAGS__"
+            echo "${IMAGE}:${VERSION}"
+            if [[ "$PRERELEASE" != "true" ]]; then echo "${IMAGE}:latest"; fi
+            echo "__TAGS__"
+          } >> $GITHUB_OUTPUT
+          echo "Publishing: ${IMAGE}:${VERSION} (prerelease=${PRERELEASE})"
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -77,9 +97,7 @@ jobs:
           file: Docker/Dockerfile
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: |
-            ${{ steps.version.outputs.IMAGE }}:${{ steps.version.outputs.VERSION }}
-            ${{ steps.version.outputs.IMAGE }}:latest
+          tags: ${{ steps.version.outputs.TAGS }}
           build-args: |
             VERSION=${{ steps.version.outputs.VERSION }}
             BUILD_DATE=${{ github.event.head_commit.timestamp }}

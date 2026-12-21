@@ -31,6 +31,7 @@ from core.utils import (
 )
 from pathlib import Path
 from drive_manager.state import get_drive_state
+from core.settings import MIN_TITLE_LENGTH_KEY, get_makemkv_min_title_length
 import requests
 
 try:
@@ -376,7 +377,7 @@ def _load_discinfo(disc_num: str, mount_point: str, refresh: bool = False, sourc
         drive_state.end_operation(disc_num, mount_point)  # End hash
         drive_state.start_operation(disc_num, mount_point, "scan")
         try:
-            min_title_len = int(os.getenv("MKVAUTO_MIN_TITLE_LENGTH", "0"))
+            min_title_len = get_makemkv_min_title_length()
             info_args = f"info dev:{mount_point} -r --minlength={min_title_len}"
             logger.debug("Calling run_makemkv disc_num=%s mount_point=%s info_args=%s", disc_num, mount_point, info_args)
             info_log, _ = run_makemkv(info_args)
@@ -407,6 +408,8 @@ def _load_discinfo(disc_num: str, mount_point: str, refresh: bool = False, sourc
             "content_hash": content_hash,
             "info_log": il_text,
             "raw_info_log": il_text,
+            # The rip must reuse this: MakeMKV numbers titles after filtering.
+            MIN_TITLE_LENGTH_KEY: min_title_len,
         }
         if disc_size_bytes:
             payload["disc_size_bytes"] = disc_size_bytes

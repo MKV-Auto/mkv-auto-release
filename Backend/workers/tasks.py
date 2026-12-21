@@ -38,7 +38,7 @@ from filelock import FileLock, Timeout
 
 from api import crud, database              # <- single source of truth
 from sqlalchemy.orm import Session
-from core.disc import Disc
+from core.disc import Disc, RippedFileLostError, scanned_min_title_length
 from core.disc_manager import get_disc_info
 from core import settings
 from core.job_state import apply_job_state, StateViolation, StageState
@@ -3031,6 +3031,9 @@ def rip_disc(
                     disc.db_mapping = disc_info.get("tracks", {})
                     disc.info_log = disc_info.get("info_log") or disc_info.get("raw_info_log")
                     disc.raw_db_query = disc_info.get("raw_db_query")
+                # Rip with the --minlength the scan used: rip_set and the title
+                # map hold that scan's indexes (mkv-auto-release#17).
+                disc.min_title_length = scanned_min_title_length(disc_info or job.disc_payload)
 
                 # Raw TheDiscDB response for raw/disc_db_query.json (labeling audit). Payload / DB
                 # cache may omit it; fetch once before rip when we have a hash.
@@ -4460,6 +4463,7 @@ def load_disc_info(self, disc_num: str, mount: str):
         disc.titles = disc_info.get("titles", {})
         disc.db_mapping = disc_info.get("tracks", {})
         disc.info_log = disc_info.get("info_log") or disc_info.get("raw_info_log")
+        disc.min_title_length = scanned_min_title_length(disc_info)
     except Exception as exc:
         # Fallback to old method for backward compatibility
         disc.load_db_info(allow_reentrant=True)
@@ -4509,21 +4513,96 @@ def start_transfer(self, job_id: str):
     See ``docs/ADR-001-postprocess-collapse.md`` and
     ``docs/plans/postprocess-collapse-325-365.md``.
     """
-    log.info("start_transfer: task received job_id=%s task_id=%s", job_id, getattr(self.request, "id", None))
-    with db_session() as db:
-        job = crud.get_job(db, job_id)
-        if not job:
-            self.add_log(None, db, f"start_transfer: Job {job_id} not found")
-            return
-        # Expose the collapsed sub-phase to the UI without touching post_state
-        # — the existing flow still drives post_state on its own.
-        job.transfer_phase = "preparing"
-        db.commit()
-    # Delegate the actual prep work to resume_postprocess. Calling the
-    # Celery-wrapped function directly with our own ``self`` re-uses the
-    # JobTask base infrastructure (add_log, retry, etc.) without an extra
-    # Celery hop. Subsequent commits will inline this body.
-    return _run_prep_phase(self, job_id)
+    task_id = getattr(self.request, "id", None)
+    log.info("start_transfer: task received job_id=%s task_id=%s", job_id, task_id)
+    # One prep run per job (#949). A second task for the same job — a
+    # duplicate dispatch, or acks_late redelivery of a task whose worker
+    # died — exits without reporting success or failure, so it can neither
+    # race the running one for the raw files nor fail a job that finished.
+    from core.disc_locks import OPERATION_PREP, release_operation_lock, try_acquire_job_lock
+
+    # The short wait rides out the health check's momentary probe of the lock.
+    lock = try_acquire_job_lock(job_id, OPERATION_PREP, timeout=_PREP_LOCK_WAIT_SECONDS)
+    if lock is None:
+        log.warning(
+            "start_transfer: job_id=%s is already being prepared by another task; "
+            "task_id=%s exits without running",
+            job_id, task_id,
+        )
+        return
+    try:
+        with db_session() as db:
+            job = crud.get_job(db, job_id)
+            if not job:
+                self.add_log(None, db, f"start_transfer: Job {job_id} not found")
+                return
+            if _prep_already_finished(job):
+                log.warning(
+                    "start_transfer: job_id=%s prep already finished "
+                    "(transfer_state=%s transfer_phase=%s); task_id=%s is a late "
+                    "duplicate or redelivery and exits",
+                    job_id, job.transfer_state, job.transfer_phase, task_id,
+                )
+                return
+            # Expose the collapsed sub-phase to the UI without touching post_state
+            # — the existing flow still drives post_state on its own.
+            job.transfer_phase = "preparing"
+            db.commit()
+        # Delegate the actual prep work to resume_postprocess. Calling the
+        # Celery-wrapped function directly with our own ``self`` re-uses the
+        # JobTask base infrastructure (add_log, retry, etc.) without an extra
+        # Celery hop. Subsequent commits will inline this body.
+        return _run_prep_phase(self, job_id)
+    finally:
+        release_operation_lock(lock)
+
+
+_PREP_LOCK_WAIT_SECONDS = 2.0
+
+
+def _split_ripped_by_presence(raw_dir, rel_paths) -> tuple[list[str], list[str]]:
+    """Ripped files still in raw, and those that are gone, each sorted (#949)."""
+    present: list[str] = []
+    gone: list[str] = []
+    for rel in sorted({str(r).replace("\\", "/") for r in (rel_paths or []) if r}):
+        (present if (Path(raw_dir) / rel).is_file() else gone).append(rel)
+    return present, gone
+
+
+def _kept_titles_lost_from_raw(ripped_files, gone_before_rename, renamed_paths, title_id_to_type) -> list[str]:
+    """Raw names of kept titles that were gone from raw and that the rename could not account for (#949).
+
+    ``gone_before_rename`` is the list taken just before the rename ran, so a
+    file this run moved is never counted. A file on it was moved by an earlier,
+    interrupted run or is simply missing; the rename puts it in
+    ``renamed_paths`` only when it finds the file at its destination with the
+    rip-time hash. Ignored titles are never moved, so they don't count.
+    """
+    gone = {str(r).replace("\\", "/") for r in (gone_before_rename or [])}
+    done = {str(k) for k in (renamed_paths or {})}
+    lost: list[str] = []
+    for tid, rel in (ripped_files or {}).items():
+        if not rel or not isinstance(rel, str) or str(tid) in done:
+            continue
+        if str((title_id_to_type or {}).get(str(tid)) or "").strip().lower() == "ignore":
+            continue
+        if rel.replace("\\", "/") in gone:
+            lost.append(rel)
+    return sorted(lost)
+
+
+def _prep_already_finished(job) -> bool:
+    """Prep is done once the transfer has been handed off or has run (#949).
+
+    A failed transfer leaves ``transfer_phase`` as it was, so it doesn't count.
+    """
+    transfer_state = getattr(job, "transfer_state", None)
+    if transfer_state == "failed":
+        return False
+    return (
+        transfer_state in ("ready", "running", "completed")
+        or getattr(job, "transfer_phase", None) in ("transferring", "verifying")
+    )
 
 
 def _maybe_auto_dispatch_remote_transfer(job_id: str, task_self) -> None:
@@ -5181,6 +5260,8 @@ def _run_prep_phase(self, job_id: str):
                                                     failure_kind="precondition")
                 return
         disc = Disc(job.disc_num, job.mount_point)
+        # A missing title map is rebuilt by rescanning; keep the rip's numbering.
+        disc.min_title_length = scanned_min_title_length(job.disc_payload)
         # Load disc map - use source_dir if files not moved, otherwise use raw (where disc map should still exist)
         disc_map_source = None
         if not files_already_moved and source_dir:
@@ -5322,7 +5403,17 @@ def _run_prep_phase(self, job_id: str):
                         rel_paths_set.add(str(v).replace("\\", "/"))
                 if not rel_paths_set:
                     rel_paths_set.update(mkv_sizes_by_relpath(source_dir).keys())
-                rel_paths_quiesce = sorted(rel_paths_set)
+                # A ripped file that is no longer in raw is not waited on: it
+                # will never appear. An interrupted earlier run may have moved
+                # it, and the rename step settles that (#949).
+                rel_paths_quiesce, _gone_from_raw = _split_ripped_by_presence(source_dir, rel_paths_set)
+                if _gone_from_raw:
+                    _gone_msg = (
+                        f"{len(_gone_from_raw)} ripped file(s) are no longer in raw "
+                        f"({', '.join(_gone_from_raw)}); checking for them at the destination"
+                    )
+                    post_log(f"postprocess_raw_quiescence: {_gone_msg}", "warning")
+                    self.add_log(job, db, f"resume_postprocess: {_gone_msg}")
                 # wait_ripped_mkvs_quiescent never completes while any file is 0 bytes (all_ok stays false).
                 # Skip the wait in that case and let pre-flight report invalid sources.
                 zero_byte_rels = []
@@ -5349,6 +5440,7 @@ def _run_prep_phase(self, job_id: str):
                             source_dir,
                             rel_paths_quiesce,
                             log_fn=lambda msg: post_log(f"postprocess_raw_quiescence: {msg}", "info"),
+                            files_must_exist=True,
                         )
                     except RuntimeError as qu_exc:
                         error_msg = f"Raw MKV quiescence wait failed before post-process: {qu_exc}"
@@ -5654,6 +5746,9 @@ def _run_prep_phase(self, job_id: str):
                                 )
                         except Exception as _exc:
                             log.warning("resume_postprocess: reserved extra names lookup failed: %s", _exc)
+                        _, _gone_before_rename = _split_ripped_by_presence(
+                            source_dir, [v for v in (ripped_files_from_payload or {}).values() if isinstance(v, str)]
+                        )
                         renamed_paths = disc.rename_outputs(
                             str(source_dir),
                             job_id=job.id,
@@ -5683,6 +5778,35 @@ def _run_prep_phase(self, job_id: str):
                         log.info("resume_postprocess: job_id=%s rename_outputs returned %s paths", job_id, len(renamed_paths) if renamed_paths else 0)
                         if not renamed_paths:
                             log.warning("resume_postprocess: job_id=%s rename_outputs returned empty mapping - no files were moved", job_id)
+                        # Backstop: the rename raises RippedFileLostError for a
+                        # gone file it can't confirm. A kept title that is still
+                        # unaccounted for must not finish without its file (#949).
+                        _lost = _kept_titles_lost_from_raw(
+                            ripped_files_from_payload, _gone_before_rename, renamed_paths, title_id_to_type
+                        )
+                        if _lost:
+                            error_msg = (
+                                f"{len(_lost)} ripped file(s) are missing from the job's raw folder and could not "
+                                f"be confirmed at the destination: {', '.join(_lost)}. Rip the disc again."
+                            )
+                            self.add_log(job, db, f"resume_postprocess: {error_msg}")
+                            post_log(f"rename_outputs: ERROR - {error_msg}", "error")
+                            log.error("resume_postprocess: job_id=%s %s", job_id, error_msg)
+                            _post_postprocess_complete_callback(
+                                job_id, success=False, error_reason=error_msg, failure_kind="precondition",
+                            )
+                            return
+                    except RippedFileLostError as lost_exc:
+                        # Raised before anything is moved (#949). No retry can
+                        # bring the file back, so the card says so.
+                        error_msg = str(lost_exc)
+                        self.add_log(job, db, f"resume_postprocess: {error_msg}")
+                        post_log(f"rename_outputs: ERROR - {error_msg}", "error")
+                        log.error("resume_postprocess: job_id=%s %s", job_id, error_msg)
+                        _post_postprocess_complete_callback(
+                            job_id, success=False, error_reason=error_msg, failure_kind="precondition",
+                        )
+                        return
                     except Exception as rename_exc:
                         error_msg = f"Post-process error during rename_outputs: {type(rename_exc).__name__}: {str(rename_exc)}"
                         self.add_log(job, db, error_msg)

@@ -134,7 +134,9 @@ def test_resume_with_stale_preparing_phase_admits_itself(test_db, dispatched, mo
     monkeypatch.setenv("MAX_CONCURRENT_POSTPROCESS", "1")
     with test_db() as db:
         job = _mk_job(db, transfer_phase="preparing")  # stale, from the failed run
-        assert gk.request_pipeline_start(db, job, "resume") == "dispatched"
+        # The Resume endpoint passes recovery=True (#949): without it the
+        # stale phase reads as "already preparing" and nothing is dispatched.
+        assert gk.request_pipeline_start(db, job, "resume", recovery=True) == "dispatched"
         assert dispatched == [str(job.id)]
 
 

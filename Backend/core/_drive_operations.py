@@ -42,6 +42,7 @@ from core.utils import (
     ensure_makemkv_index_for_mount,
 )
 from core.logging_utils import get_logger
+from core.settings import MIN_TITLE_LENGTH_KEY, get_makemkv_min_title_length
 from core.disc_locks import (
     acquire_operation_lock,
     release_operation_lock,
@@ -309,7 +310,7 @@ def _load_discinfo(disc_num: str, mount_point: str, refresh: bool = False, sourc
         log.info("Running makemkv info scan for device %s", mount_point)
         logger.debug("Starting makemkv info scan disc_num=%s mount_point=%s source=%s refresh=%s", 
                     disc_num, mount_point, source, refresh)
-        min_title_len = int(os.getenv("MKVAUTO_MIN_TITLE_LENGTH", "0"))
+        min_title_len = get_makemkv_min_title_length()
         info_args = f"info dev:{mount_point} -r --minlength={min_title_len}"
         logger.debug("About to run makemkv disc_num=%s mount_point=%s info_args=%s", disc_num, mount_point, info_args)
         info_log, _ = run_makemkv(info_args)
@@ -341,6 +342,8 @@ def _load_discinfo(disc_num: str, mount_point: str, refresh: bool = False, sourc
             "content_hash": content_hash,
             "info_log": il_text,
             "raw_info_log": il_text,
+            # The rip must reuse this: MakeMKV numbers titles after filtering.
+            MIN_TITLE_LENGTH_KEY: min_title_len,
         }
         # #723: MakeMKV reports the disc volume label on the DRV line even when
         # the title enumeration comes back empty. Keep it so the UI can name
@@ -763,7 +766,7 @@ def handle_disc_insert(disc_num: str, mount_point: str) -> dict:
         extracted_disc_name = None
         try:
             log.info(f"Running makemkv info scan for {mount_point}")
-            min_title_len = int(os.getenv("MKVAUTO_MIN_TITLE_LENGTH", "0"))
+            min_title_len = get_makemkv_min_title_length()
             info_args = f"info dev:{mount_point} -r --minlength={min_title_len}"
             info_log, _ = run_makemkv(info_args)
             il_text = str(info_log) if info_log is not None else ""
@@ -800,6 +803,9 @@ def handle_disc_insert(disc_num: str, mount_point: str) -> dict:
             "disc_num": str(extracted_disc_num) if extracted_disc_num else str(disc_num),
             "mount_point": mount_point,
         }
+        if info_log:
+            # The rip must reuse this: MakeMKV numbers titles after filtering.
+            raw_data[MIN_TITLE_LENGTH_KEY] = min_title_len
         # Add makemkv_disc_name if extracted from DRV line (for drive selection, not labeling)
         if extracted_disc_name:
             raw_data["makemkv_disc_name"] = extracted_disc_name

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from api import crud, models as db_models
 from core.job_state import apply_job_state, apply_job_state_devmode, StateViolation, StageState
 from core.utils import is_dev_mode
-from workers.tasks import generate_previews, start_transfer
+from workers.tasks import generate_previews
 from core.preview_recovery import build_preview_regeneration_state
 
 log = logging.getLogger(__name__)
@@ -158,6 +158,13 @@ def attempt_recovery(job, db: Session, error_reason: str) -> Tuple[bool, Optiona
         return False, f"Recovery failed: {exc}"
 
 
+def _readmit_to_prep(db: Session, job, reason: str) -> str:
+    """Send a job back to prep through the admission gate; "dispatched" or "queued"."""
+    from core.stage_gatekeeper import request_pipeline_start
+
+    return request_pipeline_start(db, job, reason, recovery=True)
+
+
 def _recover_postprocess(job, db: Session, error_reason: str) -> Tuple[bool, Optional[str]]:
     """Recover from post-processing failure by resuming post-process."""
     job_id = str(job.id)
@@ -192,19 +199,14 @@ def _recover_postprocess(job, db: Session, error_reason: str) -> Tuple[bool, Opt
                     reason="failure recovery: reset post-process (devmode)",
                 )
         
-        # Enqueue start_transfer (#365): the unified Phase 2 worker. The
-        # legacy resume_postprocess task name still works as a forwarding
-        # shim, but new sites target start_transfer directly so the
-        # transfer_phase=preparing marker is set without going through the
-        # shim's extra wrapping.
-        task_result = start_transfer.delay(job_id)
-        try:
-            StageState.postprocess_started(db, job, reason="failure recovery: re-enqueued start_transfer")
-        except Exception as state_exc:
-            log.warning("Job %s: postprocess_started after recovery enqueue failed: %s", job_id, state_exc)
-        log.info(f"Job {job_id}: Recovery: Re-enqueued start_transfer (task_id={task_result.id if task_result else 'unknown'})")
+        # Through the stage gatekeeper like every other dispatch (#949): this
+        # used to call start_transfer.delay directly, which is how a job whose
+        # prep was merely slow got a second and third task. recovery=True
+        # because the job still carries its old "preparing" phase.
+        admission = _readmit_to_prep(db, job, "failure recovery: re-enqueued start_transfer")
+        log.info(f"Job {job_id}: Recovery: Re-enqueued start_transfer (admission={admission})")
 
-        return True, f"Recovery: Re-enqueued post-processing (task_id={task_result.id if task_result else 'unknown'})"
+        return True, f"Recovery: Re-enqueued post-processing ({admission})"
     except Exception as exc:
         log.error(f"Job {job_id}: Post-process recovery failed: {exc}", exc_info=True)
         return False, f"Recovery failed: {exc}"
@@ -280,15 +282,11 @@ def _recover_postprocess_state(job, db: Session, error_reason: str) -> Tuple[boo
             reason="failure recovery: reset post-process state",
         )
         
-        # Re-enqueue via the unified start_transfer worker (#365).
-        task_result = start_transfer.delay(job_id)
-        try:
-            StageState.postprocess_started(db, job, reason="failure recovery: reset state and re-enqueued start_transfer")
-        except Exception as state_exc:
-            log.warning("Job %s: postprocess_started after state recovery enqueue failed: %s", job_id, state_exc)
-        log.info(f"Job {job_id}: Recovery: Reset state and re-enqueued start_transfer (task_id={task_result.id if task_result else 'unknown'})")
+        # Re-enqueue through the stage gatekeeper (#949).
+        admission = _readmit_to_prep(db, job, "failure recovery: reset state and re-enqueued start_transfer")
+        log.info(f"Job {job_id}: Recovery: Reset state and re-enqueued start_transfer (admission={admission})")
 
-        return True, f"Recovery: Reset state and re-enqueued (task_id={task_result.id if task_result else 'unknown'})"
+        return True, f"Recovery: Reset state and re-enqueued ({admission})"
     except Exception as exc:
         log.error(f"Job {job_id}: State recovery failed: {exc}", exc_info=True)
         return False, f"Recovery failed: {exc}"

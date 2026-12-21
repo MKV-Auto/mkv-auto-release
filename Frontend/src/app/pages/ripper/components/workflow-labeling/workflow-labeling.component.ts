@@ -1624,9 +1624,17 @@ export class WorkflowLabelingComponent implements OnInit, OnDestroy {
 
   onBoxsetCleared(): void {
     this.metadataSaving = true;
+    // A boxset's release is one per (movie, boxset): leaving the boxset
+    // leaves its release too. Clearing only the boxset kept the release in
+    // the form, and the save then moved that shared release out of the
+    // boxset (#943).
     this.workflowService.applyMetadataSelectionToActiveContext({
       boxsetId: null,
-      boxsetSlug: null
+      boxsetSlug: null,
+      releaseId: null,
+      releaseSlug: null,
+      releaseName: null,
+      releaseYear: null,
     }).subscribe({
       next: () => {
         this.metadataSaving = false;

@@ -85,6 +85,8 @@ ENV_SETTINGS: List[EnvSetting] = [
     EnvSetting("MKVAUTO_EJECT_ON_RESTART", "eject_on_restart", _as_bool),
     EnvSetting("MKVAUTO_FAILED_RIP_RETENTION_DAYS", "failed_rip_retention_days", _as_int,
                "0 keeps a failed copy's files until the job is dismissed"),
+    EnvSetting("MKVAUTO_MIN_TITLE_LENGTH", "makemkv_min_title_length", _as_int,
+               "seconds; MakeMKV skips shorter titles (0 lists every title)"),
     EnvSetting("MKVAUTO_PATH_TEMPLATE_MOVIE", "path_template_movie", _as_str),
     EnvSetting("MKVAUTO_PATH_TEMPLATE_SERIES", "path_template_series", _as_str),
     EnvSetting("MKVAUTO_PREVIEW_DURATION_SECONDS", "preview_duration_seconds", _as_int),

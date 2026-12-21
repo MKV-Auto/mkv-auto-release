@@ -1771,6 +1771,9 @@ def _extract_disc_scan_info(payload: dict) -> dict:
         # #753: TheDiscDB's own location for a matched disc, so an update
         # export can overwrite their entry instead of duplicating it.
         'discdb_upstream',
+        # The --minlength the stored scan ran with (mkv-auto-release#17):
+        # a job built from this scan must rip with the same value.
+        'makemkv_min_title_length',
     ]
     
     disc_info = {}
@@ -2286,6 +2289,19 @@ def _apply_scan_tracks(disc, scan_tracks: list[dict]):
             if row:
                 _reconcile_disc_title_from_scan_track(disc, row, t)
 
+        # A title this scan didn't list (now under a raised minimum length,
+        # mkv-auto-release#17) keeps its old index, which may now be another
+        # title's. Rip output is matched to rows by index, so drop the stale one.
+        scanned_indexes = {
+            _normalize_optional_int(t.get("index")) for t in scan_by_sf.values()
+        } - {None}
+        for row in existing_titles:
+            if (
+                str(getattr(row, "source_file", None) or "") not in scan_by_sf
+                and _normalize_optional_int(row.index) in scanned_indexes
+            ):
+                row.index = None
+
         existing_sf = set(by_sf.keys())
         max_order = max(
             (x.order_index for x in existing_titles if x.order_index is not None),
@@ -2398,9 +2414,11 @@ def create_job(
     disc_scan_info = _extract_disc_scan_info(payload)
     if disc_scan_info:
         _store_disc_scan_info(db, disc, disc_scan_info)
-        # Remove disc scan info fields from payload (they're now in disc.disc_info)
+        # Remove disc scan info fields from payload (they're now in disc.disc_info).
+        # The scan's --minlength stays too: the rip reads it from the job.
         for field in disc_scan_info.keys():
-            payload.pop(field, None)
+            if field != "makemkv_min_title_length":
+                payload.pop(field, None)
     if scan_tracks:
         _apply_scan_tracks(disc, scan_tracks)
     db_mapping = payload.get("tracks") or payload.get("db_mapping") or {}

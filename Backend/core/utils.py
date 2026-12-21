@@ -2970,24 +2970,37 @@ def move_with_progress(src_path: str, dest_path: str,
     total = os.path.getsize(src_path)
     copied = 0
     hasher = hashlib.new(hash_type) if hash_verify else None
+    # Copy under a temporary name and rename at the end (#949). A worker
+    # killed mid-copy used to leave a truncated file under the final name,
+    # which a later run could mistake for a finished one. Now the final name
+    # only ever holds a complete, verified file.
+    part_path = dest_path + ".part"
 
     if hash_verify:
         move_logger.debug(f"move_with_progress: Hash verification enabled (type: {hash_type})")
         if log_fn:
             log_fn(f"[postprocess] move_file: Hash verification enabled (type: {hash_type})")
 
-    with open(src_path, 'rb') as sf, open(dest_path, 'wb') as df:
-        while (chunk := sf.read(buffer_size)):
-            df.write(chunk)
-            copied += len(chunk)
-            if hasher:
-                hasher.update(chunk)
+    try:
+        with open(src_path, 'rb') as sf, open(part_path, 'wb') as df:
+            while (chunk := sf.read(buffer_size)):
+                df.write(chunk)
+                copied += len(chunk)
+                if hasher:
+                    hasher.update(chunk)
 
-            # coarse (integer) percentage to avoid chatty DB writes
-            if progress_cb:
-                progress_cb(int(copied * 100 / total))
+                # coarse (integer) percentage to avoid chatty DB writes
+                if progress_cb:
+                    progress_cb(int(copied * 100 / total))
 
-        df.flush(); os.fsync(df.fileno())
+            df.flush(); os.fsync(df.fileno())
+    except BaseException:
+        # A failed copy (disk full, unmounted share) leaves nothing behind.
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+        raise
 
     expected_digest = hasher.hexdigest() if hasher else None
     if progress_cb:
@@ -2997,14 +3010,14 @@ def move_with_progress(src_path: str, dest_path: str,
         move_logger.debug(f"move_with_progress: Verifying hash for {dest_path}")
         if log_fn:
             log_fn(f"[postprocess] move_file: Verifying hash for {dest_path}")
-        actual_digest = _hash_file(dest_path)
+        actual_digest = _hash_file(part_path)
         if actual_digest != expected_digest:
             error_msg = f"Hash mismatch: expected {expected_digest[:16]}..., got {actual_digest[:16]}..."
             move_logger.error(f"move_with_progress: {error_msg}")
             if log_fn:
                 log_fn(f"[postprocess] move_file: ERROR - {error_msg}")
             try:
-                os.remove(dest_path)
+                os.remove(part_path)
                 move_logger.debug(f"move_with_progress: Removed destination file due to hash mismatch")
                 if log_fn:
                     log_fn(f"[postprocess] move_file: Removed destination file due to hash mismatch")
@@ -3017,6 +3030,7 @@ def move_with_progress(src_path: str, dest_path: str,
             if log_fn:
                 log_fn(f"[postprocess] move_file: Hash verification passed: {actual_digest[:16]}...")
 
+    os.replace(part_path, dest_path)
     os.remove(src_path)
     # Verify file exists after move
     if os.path.exists(dest_path):

@@ -460,6 +460,9 @@ class DiscDbLookupSettings(BaseModel):
     discdb_miss_workflow_with_prefill: bool = False
     eject_after_copy: bool = False
     failed_rip_retention_days: int = Field(7, ge=0, le=3650)
+    # MakeMKV --minlength in seconds for new scans (mkv-auto-release#17).
+    # Optional so a client that predates it doesn't reset it on save.
+    makemkv_min_title_length: Optional[int] = Field(None, ge=0, le=3600)
 
 
 # Short artifact listing

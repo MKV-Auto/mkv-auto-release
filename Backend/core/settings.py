@@ -35,6 +35,9 @@ _KNOWN_TOP_LEVEL = frozenset({
     # Days a failed copy's files are kept before cleanup deletes them (#877).
     # 0 keeps them until the user dismisses the job.
     "failed_rip_retention_days",
+    # MakeMKV --minlength in seconds for new scans (mkv-auto-release#17).
+    # 0 lists every title; MakeMKV's own default is 120.
+    "makemkv_min_title_length",
     "path_template_movie",
     "path_template_series",
     # Auto-rip toggle (#331). When enabled and a disc finishes scanning,
@@ -104,6 +107,7 @@ def _default_settings() -> dict:
         "eject_after_copy": False,
         "eject_on_restart": False,
         "failed_rip_retention_days": 7,
+        "makemkv_min_title_length": 0,
         "path_template_movie": None,   # Custom path template for movies (#131), e.g. "{type_dir}/{movie} ({year})/{title}.{resolution}.mkv"
         "path_template_series": None,   # Custom path template for series (#131)
         "first_time_setup_complete": False,
@@ -243,6 +247,25 @@ def save_settings(updates: dict) -> dict:
     except Exception:
         pass
     return out
+
+
+MAKEMKV_MIN_TITLE_LENGTH_MAX = 3600
+# Where a scan payload records the --minlength it ran with.
+MIN_TITLE_LENGTH_KEY = "makemkv_min_title_length"
+
+
+def get_makemkv_min_title_length() -> int:
+    """Seconds passed to MakeMKV as ``--minlength`` when a disc is scanned.
+
+    Only new scans use it. MakeMKV numbers titles after filtering, so every
+    later MakeMKV call for a job reuses the value its scan recorded
+    (``core.disc.scanned_min_title_length``), or the indexes would shift.
+    """
+    try:
+        value = int(load_settings().get("makemkv_min_title_length", 0))
+    except (TypeError, ValueError):
+        return 0
+    return min(MAKEMKV_MIN_TITLE_LENGTH_MAX, max(0, value))
 
 
 def get_quick_postprocess_tests_enabled() -> bool:

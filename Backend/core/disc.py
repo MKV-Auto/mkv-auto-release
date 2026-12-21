@@ -302,6 +302,87 @@ def rename_title_file(old_path: str, new_path: str) -> dict:
     return result
 
 
+_RIPPED_MKV_NAME_RE = re.compile(r".*_t(\d+)\.mkv$")
+
+
+def ripped_names_missing_from(listing, ripped_files) -> list[str]:
+    """Raw MKV names the rip recorded that are no longer in the raw folder (#949).
+
+    The rename walks the raw folder's listing, so a file that an interrupted
+    earlier run already moved would never be looked at: its title dropped out
+    of the result without a word. Naming those files here puts them through
+    the same loop, where each is confirmed at its destination or the rename
+    stops.
+
+    ``ripped_files`` is ``title_id -> raw file name``. Values that are not a
+    bare ``..._tNN.mkv`` name (legacy source-file maps, post-move paths) are
+    ignored.
+    """
+    if not isinstance(ripped_files, dict):
+        return []
+    present = set(listing or [])
+    missing: list[str] = []
+    for value in ripped_files.values():
+        if not isinstance(value, str):
+            continue
+        name = value.strip()
+        if not name or os.path.basename(name) != name or not _RIPPED_MKV_NAME_RE.match(name):
+            continue
+        if name not in present and name not in missing:
+            missing.append(name)
+    return missing
+
+
+def expected_source_hash(source_hashes, *keys) -> Optional[str]:
+    """The rip-time hash for a title, whichever key it was stored under.
+
+    Current rips key ``source_hashes`` by title id; older ones by playlist
+    (``00800.mpls``) or by raw file name.
+    """
+    if not isinstance(source_hashes, dict):
+        return None
+    for key in keys:
+        if key is None:
+            continue
+        value = source_hashes.get(str(key))
+        if value:
+            return value
+    return None
+
+
+class RippedFileLostError(RuntimeError):
+    """A kept title's ripped file is gone from raw and is not, verifiably, at its destination."""
+
+
+def confirm_moved_by_earlier_run(fn: str, dst: str, expected_hash: Optional[str]) -> None:
+    """Return when ``dst`` is the ripped file ``fn``, moved by a run that never finished (#949).
+
+    Anything short of a file with the rip-time hash raises
+    :class:`RippedFileLostError`: nothing else proves the file there is this
+    job's, and a shared library may hold another rip under the same name.
+    The file at ``dst`` is never changed.
+    """
+    lead = f"Ripped file {fn} is no longer in the job's raw folder"
+    if not os.path.isfile(dst):
+        raise RippedFileLostError(f"{lead} and is not at its destination ({dst}). Rip the disc again.")
+    if not expected_hash:
+        raise RippedFileLostError(
+            f"{lead}, and the rip recorded no hash to check the file at its destination against ({dst}). "
+            "Rip the disc again."
+        )
+    import hashlib
+
+    hasher = hashlib.sha256()
+    with open(dst, "rb") as fh:
+        while chunk := fh.read(8 * 1024 * 1024):
+            hasher.update(chunk)
+    if hasher.hexdigest() != expected_hash:
+        raise RippedFileLostError(
+            f"{lead}, and the file at its destination ({dst}) is not the one that was ripped. "
+            "Rip the disc again."
+        )
+
+
 class OutputCollisionError(RuntimeError):
     """Two titles resolved to the same output filename.
 
@@ -336,6 +417,25 @@ def persist_raw_progress_log(output_folder: str, log: str) -> None:
         f.write(log)
 
 
+def scanned_min_title_length(payload: dict | None) -> int:
+    """The ``--minlength`` a disc's scan ran with (mkv-auto-release#17).
+
+    MakeMKV numbers titles after dropping the short ones, so a rip or rescan
+    with a different value can give the same index to a different title.
+    Payloads from before the setting existed don't record it; their scan used
+    ``MKVAUTO_MIN_TITLE_LENGTH`` directly, so that is the fallback.
+    """
+    from core.settings import MIN_TITLE_LENGTH_KEY
+
+    value = (payload or {}).get(MIN_TITLE_LENGTH_KEY)
+    if value is None:
+        value = os.getenv("MKVAUTO_MIN_TITLE_LENGTH", "0")
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 class Disc:
     """
     Encapsulates disc ripping and renaming logic.
@@ -361,6 +461,9 @@ class Disc:
         self.release_discs = []
         self.label_required = False
         self.info_log = None  # raw makemkv info output when available
+        # --minlength this disc was scanned with; None until a caller sets it
+        # from the job's payload. See effective_min_title_length().
+        self.min_title_length: Optional[int] = None
         # Movie data from DiscDB
         self.tmdb_id = None
         self.tmdb_type = None
@@ -378,6 +481,14 @@ class Disc:
         self.skip_autoscan = os.getenv("MKVAUTO_DISABLE_AUTOSCAN", "").lower() in ("1", "true", "yes")
         self.log_fn = None
         self.release_resolution = None  # Highest resolution across all discs in the release
+
+    def effective_min_title_length(self) -> int:
+        """``--minlength`` for MakeMKV calls on this disc: the scan's value
+        when the caller set it, otherwise the current setting."""
+        if self.min_title_length is not None:
+            return self.min_title_length
+        from core.settings import get_makemkv_min_title_length
+        return get_makemkv_min_title_length()
 
     def _makemkv_source_spec(self) -> str:
         """Return ``dev:{mount_point}`` for MakeMKV commands.
@@ -585,7 +696,7 @@ class Disc:
                 except Exception:
                     pass
 
-            min_title_len = int(os.getenv("MKVAUTO_MIN_TITLE_LENGTH", "0"))
+            min_title_len = self.effective_min_title_length()
             src = self._makemkv_source_spec()
             os.makedirs(output_folder, exist_ok=True)
             progress_log_path = Path(output_folder) / "makemkv_progress.log"
@@ -608,7 +719,7 @@ class Disc:
                     logger.info(msg)
                     args = (
                         f"mkv {src} {title_idx} {output_folder} -r "
-                        f"--progress=-same --minlength=0"
+                        f"--progress=-same --minlength={min_title_len}"
                     )
                     seg_log, makemkv_pid = run_makemkv(
                         args, line_cb=log_hook, log_path=progress_log_path,
@@ -762,7 +873,7 @@ class Disc:
                 self.titles = {}
             else:
                 logger.info("No titles_map.json or disc_info.json found, scanning disc to generate map")
-                min_title_len = int(os.getenv("MKVAUTO_MIN_TITLE_LENGTH", "0"))
+                min_title_len = self.effective_min_title_length()
                 # Use robot mode (-r) so downstream parsing can read MSG/TINFO/SINFO lines.
                 args = f"info {self._makemkv_source_spec()} -r --minlength={min_title_len}"
                 log, _ = run_makemkv(args, log_path=Path(output_folder) / "makemkv_info.log")
@@ -803,7 +914,7 @@ class Disc:
         
         try:
             # Robot mode (-r) ensures MSG/TINFO/SINFO lines are present for parsing.
-            min_title_len = int(os.getenv("MKVAUTO_MIN_TITLE_LENGTH", "0"))
+            min_title_len = self.effective_min_title_length()
             func_logger.debug("Starting makemkv info scan in fallback disc_num=%s mount_point=%s", self.disc_num, self.mount_point)
             log, _ = run_makemkv(f"info {self._makemkv_source_spec()} -r --minlength={min_title_len}")
             self.info_log = log
@@ -1032,6 +1143,11 @@ class Disc:
                 except Exception:
                     pass
             return renamed_paths  # Return empty dict if we can't list files
+
+        # Files an interrupted earlier run already moved (#949). First in the
+        # list: one that can't be confirmed stops the run before anything moves.
+        gone_from_raw = ripped_names_missing_from(extracted_files, final_paths)
+        extracted_files = gone_from_raw + list(extracted_files)
 
         for title in self.titles:
             try:
@@ -1438,6 +1554,23 @@ class Disc:
                     raise OutputCollisionError(error_msg)
                 claimed_dsts[dst] = fn
 
+                if fn in gone_from_raw and not src_exists:
+                    confirm_moved_by_earlier_run(
+                        fn, dst, expected_source_hash(source_hashes, title_id_from_final_paths, source_file, fn)
+                    )
+                    files_processed += 1
+                    if progress_cb:
+                        progress_cb(files_processed, total_files, fn)
+                    if title_id_from_final_paths and transient_root:
+                        renamed_paths[str(title_id_from_final_paths)] = os.path.relpath(dst, transient_root)
+                    series_logger.info(f"_rename_series: {fn} was already moved by an earlier run; verified at {dst}")
+                    if self.log_fn:
+                        try:
+                            self.log_fn(f"[postprocess] Already moved by an earlier run, verified: {fn} -> {dst}")
+                        except Exception:
+                            pass
+                    continue
+
                 if not src_exists and dst_exists:
                     # Source file doesn't exist but destination does - likely already processed
                     # Verify hash if source_hashes is available
@@ -1580,7 +1713,7 @@ class Disc:
                         self.log_fn(f"[postprocess] Completed file {files_processed}/{total_files}: {fn} -> {dst}")
                     except Exception:
                         pass
-            except OutputCollisionError:
+            except (OutputCollisionError, RippedFileLostError):
                 # Losing a file is not something to record and continue past.
                 raise
             except Exception as e:
@@ -1679,6 +1812,10 @@ class Disc:
                 except Exception:
                     pass
             return
+        # Files an interrupted earlier run already moved (#949). First in the
+        # list: one that can't be confirmed stops the run before anything moves.
+        gone_from_raw = ripped_names_missing_from(all_files, final_paths)
+        all_files = gone_from_raw + list(all_files)
         mkv_files = [f for f in all_files if f.lower().endswith(".mkv")]
         total_files = len(mkv_files)
         logger.info(f"_rename_movie: Found {total_files} MKV files to process in {origin_folder}")
@@ -1968,6 +2105,23 @@ class Disc:
             
             logger.info(f"_rename_movie: Processing {fn} ({src_size} bytes) -> {new_name} (source: {src}, dest: {dst})")
             logger.debug(f"_rename_movie: File {fn}: src_exists={src_exists}, dst_exists={dst_exists}, src={src}, dst={dst}")
+
+            if fn in gone_from_raw and not src_exists:
+                confirm_moved_by_earlier_run(
+                    fn, dst, expected_source_hash(source_hashes, title_id_from_final_paths, source_file, fn)
+                )
+                files_processed += 1
+                if progress_cb:
+                    progress_cb(files_processed, total_files, fn)
+                if title_id_from_final_paths and transient_root:
+                    renamed_paths[str(title_id_from_final_paths)] = os.path.relpath(dst, transient_root)
+                logger.info(f"_rename_movie: {fn} was already moved by an earlier run; verified at {dst}")
+                if self.log_fn:
+                    try:
+                        self.log_fn(f"[postprocess] Already moved by an earlier run, verified: {fn} -> {dst}")
+                    except Exception:
+                        pass
+                continue
             
             if not src_exists and dst_exists:
                 # Source file doesn't exist but destination does - likely already processed

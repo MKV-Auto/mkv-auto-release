@@ -74,9 +74,13 @@ def test_selective_rip_invokes_per_title(disc, tmp_path):
     assert all(" all " not in a for a in invoked_args)
 
 
-def test_selective_rip_uses_minlength_zero(disc, tmp_path):
-    """Per-title invocation uses --minlength=0 to bypass the global filter
-    (we already know exactly which titles we want)."""
+def test_selective_rip_uses_the_scan_minlength(disc, tmp_path):
+    """Per-title invocation uses the --minlength the disc was scanned with.
+
+    rip_set holds that scan's indexes, and MakeMKV numbers titles after
+    filtering, so any other value can rip the wrong title
+    (mkv-auto-release#17; more cases in test_min_title_length.py)."""
+    disc.min_title_length = 0
     out = tmp_path / "out"
     out.mkdir()
     with patch("core.disc.run_makemkv") as run_mk:

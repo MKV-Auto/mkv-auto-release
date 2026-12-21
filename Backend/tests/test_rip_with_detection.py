@@ -38,7 +38,10 @@ def test_preview_and_detect_task_registered():
 def test_preview_and_detect_sets_metadata_when_scan_enabled(test_db, tmp_path, monkeypatch):
     """With metadata scan enabled and mocked scan_file_metadata, preview_and_detect sets metadata_results and DiscTitle.metadata_scan."""
     monkeypatch.setattr(tasks, "DATA_ROOT", tmp_path / "data")
-    monkeypatch.setattr(tasks.celery_app.conf, "task_always_eager", True)
+    # setitem, not setattr: the Celery config is a mapping whose settings are
+    # not instance attributes, and pytest 9.2 restores a patched attribute by
+    # deleting it when it was not in the instance's __dict__, which fails here.
+    monkeypatch.setitem(tasks.celery_app.conf, "task_always_eager", True)
     title_id = "00100"
     meta_dict = {
         "format": {"duration": 120.0, "size": 1000, "bit_rate": 10000},

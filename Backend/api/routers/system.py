@@ -1260,27 +1260,33 @@ async def dismiss_support_prompt(
 
 @router.get("/discdb-lookup/config", response_model=DiscDbLookupSettings)
 async def get_discdb_lookup_config() -> DiscDbLookupSettings:
-    """Copy settings: DiscDB prefill toggle, eject after copy, failed-copy retention."""
+    """Copy settings: DiscDB prefill toggle, eject after copy, failed-copy
+    retention, minimum title length."""
     s = settings.load_settings()
     return DiscDbLookupSettings(
         discdb_miss_workflow_with_prefill=settings.get_discdb_miss_workflow_with_prefill(),
         eject_after_copy=bool(s.get("eject_after_copy", False)),
         failed_rip_retention_days=failed_rip_retention_days(),
+        makemkv_min_title_length=settings.get_makemkv_min_title_length(),
     )
 
 
 @router.post("/discdb-lookup/config", response_model=DiscDbLookupSettings)
 async def save_discdb_lookup_config(payload: DiscDbLookupSettings) -> DiscDbLookupSettings:
     settings.set_discdb_miss_workflow_with_prefill(payload.discdb_miss_workflow_with_prefill)
-    settings.save_settings({
+    updates = {
         "eject_after_copy": payload.eject_after_copy,
         "failed_rip_retention_days": payload.failed_rip_retention_days,
-    })
+    }
+    if payload.makemkv_min_title_length is not None:
+        updates["makemkv_min_title_length"] = payload.makemkv_min_title_length
+    settings.save_settings(updates)
     s = settings.load_settings()
     return DiscDbLookupSettings(
         discdb_miss_workflow_with_prefill=settings.get_discdb_miss_workflow_with_prefill(),
         eject_after_copy=bool(s.get("eject_after_copy", False)),
         failed_rip_retention_days=failed_rip_retention_days(),
+        makemkv_min_title_length=settings.get_makemkv_min_title_length(),
     )
 
 

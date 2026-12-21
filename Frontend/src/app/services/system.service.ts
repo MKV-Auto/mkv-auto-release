@@ -388,13 +388,18 @@ export interface TmdbConfigResponse {
   backfill?: TmdbBackfillSummary | null;
 }
 
-/** Copy settings: DiscDB prefill toggle, eject after copy, failed-copy retention. */
+/** Copy settings: DiscDB prefill toggle, eject after copy, failed-copy retention, minimum title length. */
 export interface DiscDbLookupConfig {
   discdb_miss_workflow_with_prefill: boolean;
   /** Eject once the copy has finished and verified (#911). */
   eject_after_copy: boolean;
   /** Days a failed copy's files are kept before cleanup deletes them; 0 = until dismissed (#877). */
   failed_rip_retention_days: number;
+  /**
+   * MakeMKV --minlength in seconds for new scans; shorter titles aren't listed,
+   * copied or previewed. 0 lists every title.
+   */
+  makemkv_min_title_length: number;
 }
 
 /** Auto-rip toggle (#331): rip on insert for both DiscDB hits and misses. */

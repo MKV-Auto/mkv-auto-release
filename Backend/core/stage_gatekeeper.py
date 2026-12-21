@@ -113,8 +113,58 @@ def mark_queued(db: Any, job: Any, *, commit: bool = True) -> None:
             db.commit()
 
 
+# A job in one of these is already admitted to prep, or past it.
+_PREP_OR_LATER_PHASES = ("preparing", "transferring", "verifying")
+_PAST_PREP_TRANSFER_STATES = ("ready", "running", "completed")
+
+
+def pipeline_already_admitted(db: Any, job: Any) -> bool:
+    """True when ``job`` is already being prepared or is past prep.
+
+    mkv-auto-release#15 (#949): eight call sites reach
+    :func:`request_pipeline_start`, and nothing stopped a second caller
+    from dispatching a job that was already preparing. Two ``start_transfer``
+    tasks then prepped it in parallel; the one that lost the race waited
+    forever on a file the winner had moved, and ``acks_late`` redelivery
+    kept it jamming the postprocess queue.
+
+    Reads the row's committed state under ``FOR UPDATE`` so two concurrent
+    admissions serialise: the second sees the first's ``preparing`` once
+    it commits. A queued job (``dispatch_queued_at`` set) is never
+    admitted, whatever its phase says: a resumed job can carry a stale
+    ``preparing`` from its failed attempt (see :func:`_count_preparing`).
+    """
+    from api import models
+
+    row = (
+        db.query(
+            models.Job.job_status,
+            models.Job.transfer_phase,
+            models.Job.transfer_state,
+            models.Job.dispatch_queued_at,
+        )
+        .filter(models.Job.id == str(job.id))
+        .with_for_update()
+        .one_or_none()
+    )
+    if row is None:
+        return False
+    job_status, transfer_phase, transfer_state, queued_at = row
+    if queued_at is not None or job_status not in _ACTIVE_JOB_STATUSES:
+        return False
+    # A failed transfer keeps the job running and leaves transfer_phase as
+    # it was; nothing is in flight, so a new prep may start.
+    if transfer_state == "failed":
+        return False
+    return (
+        transfer_phase in _PREP_OR_LATER_PHASES
+        or transfer_state in _PAST_PREP_TRANSFER_STATES
+    )
+
+
 def request_pipeline_start(
     db: Any, job: Any, reason: str, *, apply_started: bool = True,
+    recovery: bool = False,
     **postprocess_started_kwargs: Any,
 ) -> str:
     """Admit-or-queue the unified ``start_transfer`` prep task.
@@ -128,8 +178,22 @@ def request_pipeline_start(
     every stage state untouched; ``promote_queued_stages`` dispatches it
     when a slot frees.
 
-    Returns ``"dispatched"`` or ``"queued"``.
+    A job that is already preparing or past prep is left alone and
+    ``"already_running"`` is returned (#949). ``recovery=True`` (the user's
+    Resume) skips that check, because a failed job keeps a stale
+    ``preparing``; the per-job lock in ``start_transfer`` still stops two
+    tasks running at once.
+
+    Returns ``"dispatched"``, ``"queued"`` or ``"already_running"``.
     """
+    if not recovery and pipeline_already_admitted(db, job):
+        logger.warning(
+            "stage_gatekeeper: job %s is already preparing or past prep; "
+            "not dispatching start_transfer again (reason=%s)",
+            job.id, reason,
+        )
+        return "already_running"
+
     if not postprocess_slot_available(db, exclude_job_id=str(job.id)):
         mark_queued(db, job)
         logger.info(
