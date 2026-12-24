@@ -161,3 +161,157 @@ def test_newest_migration_preserves_existing_rows(throwaway_db, monkeypatch):
     assert discs == 1, "newest migration's down/up dropped the seeded disc row"
     assert jobs == 1, "newest migration's down/up dropped the seeded job row"
     eng.dispose()
+
+
+def test_angle_migration_keeps_every_title_and_its_label(throwaway_db, monkeypatch):
+    """202612210000 (#904): every existing title becomes angle 1 with its label
+    intact, a second angle of the same playlist can then be stored, and the
+    (declared lossy) downgrade removes only the alternate-angle rows."""
+    from alembic import command
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm import sessionmaker
+
+    from api import models
+
+    monkeypatch.setenv("DATABASE_URL", throwaway_db)
+    cfg = _alembic_cfg()
+    command.upgrade(cfg, "202612210000")
+
+    eng = create_engine(throwaway_db)
+    Session = sessionmaker(bind=eng)
+    with Session() as s:
+        disc = models.Disc(content_hash=f"angle-{uuid.uuid4().hex}")
+        s.add(disc)
+        s.flush()
+        feature = models.DiscTitle(disc_id=disc.id, source_file="00850.mpls", index=2,
+                                   title="A New Hope", type="movie")
+        alternate = models.DiscTitle(disc_id=disc.id, source_file="00850.mpls", index=3,
+                                     angle=2, type="ignore")
+        other = models.DiscTitle(disc_id=disc.id, source_file="00650.mpls", index=0, title="Extra")
+        s.add_all([feature, alternate, other])
+        s.flush()
+        s.add(models.TitleStream(disc_id=disc.id, title_id=alternate.id, stream_index=0))
+        s.commit()
+        disc_id, feature_id, alternate_id, other_id = disc.id, feature.id, alternate.id, other.id
+
+    # One row per (playlist, angle) is still enforced.
+    with Session() as s:
+        s.add(models.DiscTitle(disc_id=disc_id, source_file="00850.mpls", index=9))
+        with pytest.raises(IntegrityError):
+            s.commit()
+
+    command.downgrade(cfg, "-1")
+    with eng.connect() as c:
+        rows = dict(c.execute(text("SELECT id, title FROM disc_titles WHERE disc_id = :d"),
+                              {"d": disc_id}).all())
+    assert rows == {feature_id: "A New Hope", other_id: "Extra"}, "downgrade must drop only the alternate angle"
+
+    command.upgrade(cfg, "head")
+    with eng.connect() as c:
+        rows = c.execute(text("SELECT id, title, angle FROM disc_titles WHERE disc_id = :d ORDER BY title"),
+                         {"d": disc_id}).all()
+    assert [tuple(r) for r in rows] == [(feature_id, "A New Hope", 1), (other_id, "Extra", 1)]
+    assert alternate_id not in {r[0] for r in rows}
+    eng.dispose()
+
+
+def _movie_rows(conn):
+    return [tuple(r) for r in conn.execute(
+        text("SELECT name, tmdb_id, tmdb_type FROM movies ORDER BY name")
+    ).all()]
+
+
+def _movie_unique_keys(conn):
+    return sorted(
+        (r[0], r[1]) for r in conn.execute(text(
+            "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conrelid = 'movies'::regclass AND contype = 'u'"
+        )).all()
+    )
+
+
+def test_tmdb_per_type_migration_keeps_every_title(throwaway_db, monkeypatch):
+    """202612230000 (#959): existing titles are untouched, a movie and a show
+    with one TMDB number can both be stored afterwards, and the downgrade
+    refuses (changing nothing) rather than choose which of them to lose."""
+    from alembic import command
+    from sqlalchemy.exc import IntegrityError
+
+    monkeypatch.setenv("DATABASE_URL", throwaway_db)
+    cfg = _alembic_cfg()
+    command.upgrade(cfg, "202610200001")
+
+    eng = create_engine(throwaway_db)
+    insert = text("INSERT INTO movies (id, name, tmdb_id, tmdb_type) VALUES (:i, :n, :t, :k)")
+
+    def add(name, tmdb_id, kind):
+        with eng.begin() as c:
+            c.execute(insert, {"i": str(uuid.uuid4()), "n": name, "t": tmdb_id, "k": kind})
+
+    add("The Empire Strikes Back", "1891", "movie")
+    add("Untyped", "42", None)
+    add("No number", None, "movie")
+    with pytest.raises(IntegrityError):  # the old rule: one title per number
+        add("Rome", "1891", "tv")
+    with eng.connect() as c:
+        before = _movie_rows(c)
+
+    command.upgrade(cfg, "202612230000")
+    with eng.connect() as c:
+        assert _movie_rows(c) == before
+        assert _movie_unique_keys(c) == [("uq_movies_tmdb_id_type", "UNIQUE (tmdb_id, tmdb_type)")]
+
+    # Round trip with nothing shared: the old rule comes back under its old name.
+    command.downgrade(cfg, "-1")
+    with eng.connect() as c:
+        assert _movie_rows(c) == before
+        assert _movie_unique_keys(c) == [("films_tmdb_id_key", "UNIQUE (tmdb_id)")]
+    command.upgrade(cfg, "202612230000")
+
+    add("Rome", "1891", "tv")
+    add("No number either", None, "movie")
+    with pytest.raises(IntegrityError):
+        add("Rome again", "1891", "tv")
+    with eng.connect() as c:
+        both = _movie_rows(c)
+    assert len(both) == len(before) + 2
+
+    with pytest.raises(Exception, match="1891"):
+        command.downgrade(cfg, "-1")
+    with eng.connect() as c:
+        assert _movie_rows(c) == both, "a refused downgrade must leave every title"
+        assert _movie_unique_keys(c) == [("uq_movies_tmdb_id_type", "UNIQUE (tmdb_id, tmdb_type)")]
+
+    command.upgrade(cfg, "head")
+    with eng.connect() as c:
+        assert _movie_rows(c) == both
+    eng.dispose()
+
+
+def test_tmdb_per_type_migration_accepts_a_database_that_already_has_the_rule(throwaway_db, monkeypatch):
+    """A reporter's fork ran a migration with this revision id before we wrote
+    ours. Two shapes must upgrade cleanly: a database stamped at this revision
+    (only later migrations run), and one that has the new constraint but not
+    the stamp (upgrade() must not try to create it twice)."""
+    from alembic import command
+
+    monkeypatch.setenv("DATABASE_URL", throwaway_db)
+    cfg = _alembic_cfg()
+    command.upgrade(cfg, "202610200001")
+    eng = create_engine(throwaway_db)
+    with eng.begin() as c:
+        c.execute(text("ALTER TABLE movies DROP CONSTRAINT films_tmdb_id_key"))
+        c.execute(text("ALTER TABLE movies ADD CONSTRAINT uq_movies_tmdb_id_type UNIQUE (tmdb_id, tmdb_type)"))
+        c.execute(text("INSERT INTO movies (id, name, tmdb_id, tmdb_type) VALUES "
+                       "('m1', 'The Empire Strikes Back', '1891', 'movie'), ('m2', 'Rome', '1891', 'tv')"))
+
+    command.upgrade(cfg, "202612230000")  # constraint present, stamp absent
+    with eng.connect() as c:
+        assert _movie_unique_keys(c) == [("uq_movies_tmdb_id_type", "UNIQUE (tmdb_id, tmdb_type)")]
+
+    command.upgrade(cfg, "head")  # stamped at this revision: the fork's state
+    with eng.connect() as c:
+        assert len(_movie_rows(c)) == 2
+        assert c.execute(text("SELECT COUNT(*) FROM information_schema.columns "
+                              "WHERE table_name = 'disc_titles' AND column_name = 'angle'")).scalar() == 1
+    eng.dispose()

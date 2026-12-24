@@ -19,9 +19,14 @@ from core.utils import (
     get_disc_size_bytes_for_mount_point,
 )
 from parsing.disc_parser import hydrate_disc_payload
+from core.angles import discdb_entry_for_title, is_alternate_angle, title_angle, title_key
 from core.settings import get_discdb_miss_workflow_with_prefill
 from core.title_type_normalize import normalize_title_type_for_storage as _canonical_disc_title_type
-from core.tmdb_scraper import fetch_tmdb_metadata_for_id, normalize_tmdb_id_str
+from core.tmdb_scraper import (
+    fetch_tmdb_metadata_for_id,
+    normalize_tmdb_id_str,
+    normalize_tmdb_type_for_scrape,
+)
 from core.release_link_validation import (
     normalize_gtin_from_discdb,
     release_link_ready as release_link_ready_for_disc,
@@ -340,10 +345,73 @@ def _title_case(name: str | None) -> str | None:
     return " ".join(w.capitalize() if w else "" for w in str(name).split())
 
 
+def find_movie_by_tmdb(
+    db: Session,
+    tmdb_id: str | int | None,
+    tmdb_type: str | None,
+    *,
+    exclude_movie_id: str | None = None,
+) -> models.Movie | None:
+    """The stored title for a TMDB number *and* type, or None (#959).
+
+    TMDB numbers movies and TV shows separately (movie/1891 is The Empire
+    Strikes Back, tv/1891 is Rome), so the number alone can name an unrelated
+    title. Every lookup of a stored title by TMDB number goes through here.
+
+    Where the type is not known on one side, the number still decides, as it
+    did before types were compared:
+      * a stored row with no type matches either type, after any row whose
+        type matches exactly;
+      * a caller that passes no type gets the oldest row with that number.
+    """
+    tid = normalize_tmdb_id_str(tmdb_id)
+    if not tid:
+        return None
+    query = db.query(models.Movie).filter(models.Movie.tmdb_id == tid)
+    if exclude_movie_id:
+        query = query.filter(models.Movie.id != exclude_movie_id)
+    rows = query.order_by(models.Movie.created_at, models.Movie.id).all()
+    if not rows:
+        return None
+    if not str(tmdb_type or "").strip():
+        return rows[0]
+    wanted = normalize_tmdb_type_for_scrape(tmdb_type)
+    untyped = None
+    for row in rows:
+        if not str(row.tmdb_type or "").strip():
+            untyped = untyped or row
+        elif normalize_tmdb_type_for_scrape(row.tmdb_type) == wanted:
+            return row
+    return untyped
+
+
+def tmdb_type_from_payload(payload: dict) -> str | None:
+    """'movie' or 'tv' when a label/DiscDB payload says which, else None.
+
+    ``group_type == "movie"`` is the label form's default, so alone it is not
+    evidence: only an explicit ``tmdb_type``, a media/title type, or a series
+    group type counts.
+    """
+    media_hint = payload.get("media_type") or payload.get("title_type")
+    group_type = str(payload.get("group_type") or "").strip().lower()
+    if not (
+        str(payload.get("tmdb_type") or "").strip()
+        or media_hint
+        or group_type in ("series", "tv")
+    ):
+        return None
+    return normalize_tmdb_type_for_scrape(
+        payload.get("tmdb_type"),
+        media_type=media_hint,
+        group_type=group_type,
+        title_type=payload.get("title_type"),
+    )
+
+
 def _ensure_movie_from_discdb(db: Session, payload: dict) -> str | None:
     """
     Ensure a movie exists from DiscDB data. Only creates movies if TMDB ID is present.
-    Looks up existing movie by TMDB ID if available.
+    Looks up existing movie by TMDB ID and type if available.
     Returns movie_id or None if movie data is insufficient or no TMDB ID.
 
     For new rows, prefers TMDB page scrape (same as /movies/lookup) for name, year, type, and poster;
@@ -354,7 +422,7 @@ def _ensure_movie_from_discdb(db: Session, payload: dict) -> str | None:
     if not tmdb_id:
         return None
 
-    existing = db.query(models.Movie).filter(models.Movie.tmdb_id == tmdb_id).first()
+    existing = find_movie_by_tmdb(db, tmdb_id, tmdb_type_from_payload(payload))
     if existing:
         return existing.id
 
@@ -384,7 +452,9 @@ def _ensure_movie_from_discdb(db: Session, payload: dict) -> str | None:
         name=movie_name,
         production_year=production_year,
         tmdb_id=tmdb_id,
-        tmdb_type=tmdb_type,
+        # Store the type the lookup above used, so the next lookup for this
+        # number and type finds this row exactly (#959).
+        tmdb_type=tmdb_type or tmdb_type_from_payload(payload),
         cover_url=cover_url,
     )
     db.add(new_movie)
@@ -1862,10 +1932,16 @@ def _apply_discdb_metadata_to_titles(disc, db_mapping: dict):
         src = getattr(title, "source_file", None)
         if not src or src not in db_mapping:
             continue
-        track_data = db_mapping.get(src)
+        # Each angle gets TheDiscDB's entry for its own segment map; a bare
+        # playlist name labels angle 1 only (#904).
+        track_data = discdb_entry_for_title(db_mapping, src, title)
         if not isinstance(track_data, dict):
             continue
-        if hasattr(title, "type"):
+        # An alternate angle TheDiscDB names as content is selected like any
+        # other title it names; one it leaves unnamed stays unselected (#904).
+        if hasattr(title, "type") and not (
+            is_alternate_angle(title) and not str(track_data.get("type") or "").strip()
+        ):
             type_val = track_data.get("type")
             if type_val is None or (isinstance(type_val, str) and not type_val.strip()):
                 type_val = "ignore"
@@ -1914,14 +1990,25 @@ def _apply_discdb_tracks(disc, db_mapping: dict):
 
     prefill_miss = get_discdb_miss_workflow_with_prefill()
 
-    for idx, (source_file, track_data) in enumerate(db_mapping.items()):
-        if not isinstance(track_data, dict):
+    # A playlist TheDiscDB lists per angle becomes one row per angle (#904).
+    entries: list[tuple[str, dict, int]] = []
+    for source_file, entry in db_mapping.items():
+        if not isinstance(entry, dict):
             continue
+        variants = entry.get("angles")
+        if isinstance(variants, list) and variants:
+            for variant in variants:
+                if isinstance(variant, dict):
+                    entries.append((source_file, variant, title_angle(variant)))
+        else:
+            entries.append((source_file, entry, 1))
+
+    for idx, (source_file, track_data, angle) in enumerate(entries):
         type_val = track_data.get("type")
         if type_val is None or (isinstance(type_val, str) and not type_val.strip()):
             type_val = "ignore"
         type_val = _canonical_disc_title_type(type_val)
-        if prefill_miss and type_val == "ignore":
+        if prefill_miss and type_val == "ignore" and angle == 1:
             type_val = None
         imported_title = track_data.get("episode_name") or track_data.get("title")
         imported_season = _normalize_optional_int(track_data.get("season"))
@@ -1932,6 +2019,8 @@ def _apply_discdb_tracks(disc, db_mapping: dict):
             index=None,
             order_index=idx,
             source_file=str(source_file),
+            angle=angle,
+            segment_map=track_data.get("segment_map"),
             # DiscDB import → auto provenance for every label field.
             # Mirror the helper's resolution rule at construction time
             # (no user_* yet, so each resolved cache = its auto column).
@@ -1966,6 +2055,11 @@ def _append_disc_title_from_scan_track(disc, t: dict, order_index: int) -> model
     if isinstance(type_val, str) and not type_val.strip():
         type_val = None
     type_val = _canonical_disc_title_type(type_val)
+    angle = title_angle(t)
+    if angle > 1 and type_val is None:
+        # "Copy all" skips alternate angles, so one is not part of the job until
+        # TheDiscDB names it or the user ticks it (core/angles.py).
+        type_val = "ignore"
     streams = t.get("streams") or []
     title_row = models.DiscTitle(
         id=str(uuid.uuid4()),
@@ -1974,6 +2068,7 @@ def _append_disc_title_from_scan_track(disc, t: dict, order_index: int) -> model
         order_index=order_index,
         comment=t.get("comment"),
         source_file=source_key,
+        angle=angle,
         segment_map=t.get("segment_map"),
         duration=coerce_duration_seconds(t.get("duration")) if isinstance(t.get("duration"), str) else t.get("duration"),
         duration_raw=t.get("duration_raw") or t.get("duration"),
@@ -2164,7 +2259,8 @@ def _add_title_streams_for_title_from_scan(disc, title_row: models.DiscTitle, t:
 
 def _reconcile_disc_title_from_scan_track(disc, title_row: models.DiscTitle, t: dict) -> None:
     """
-    Update an existing DiscTitle + title_streams from latest scan for the same source_file.
+    Update an existing DiscTitle + title_streams from latest scan for the same
+    (source_file, angle).
     Always overwrites MakeMKV index and structural fields from the scan (rescan may renumber).
     """
     source_key = t.get("source_file") or t.get("track_id")
@@ -2176,6 +2272,7 @@ def _reconcile_disc_title_from_scan_track(disc, title_row: models.DiscTitle, t: 
     title_row.index = t.get("index")
     title_row.comment = t.get("comment")
     title_row.source_file = str(source_key)
+    title_row.angle = title_angle(t)
     title_row.segment_map = t.get("segment_map")
     title_row.duration = (
         coerce_duration_seconds(t.get("duration")) if isinstance(t.get("duration"), str) else t.get("duration")
@@ -2185,8 +2282,15 @@ def _reconcile_disc_title_from_scan_track(disc, title_row: models.DiscTitle, t: 
     title_row.display_size = t.get("display_size")
     # Scan-derived season/episode are automation's opinion; a user's
     # values on a reconciled row survive through resolution.
-    set_title_field(title_row, "season", _normalize_optional_int(t.get("season")), source="auto")
-    set_title_field(title_row, "episode", _normalize_optional_int(t.get("episode")), source="auto")
+    # A scan carries them only when TheDiscDB tracks were merged into it. Once
+    # the disc is linked to a release the lookup is answered from our own
+    # database with no tracks (get_discdb_data_from_db), so a missing number
+    # means "this scan doesn't know", not "cleared": keep what is stored, as
+    # `type` does below (#960).
+    for numbered in ("season", "episode"):
+        scanned = _normalize_optional_int(t.get(numbered))
+        if scanned is not None:
+            set_title_field(title_row, numbered, scanned, source="auto")
     title_row.chapters = t.get("chapters") or t.get("chapters_info")
     title_row.streams = t.get("streams") or []
     title_row.language_code = t.get("language_code")
@@ -2270,17 +2374,19 @@ def _apply_scan_tracks(disc, scan_tracks: list[dict]):
                     has_incorrect_source_files = True
                     break
 
-    # Existing rows with real filenames: reconcile by source_file, then append new titles only.
+    # Existing rows with real filenames: reconcile by (source_file, angle), then
+    # append new titles only. Each angle of a multi-angle playlist is its own
+    # title (#904); a single-angle title's key is (source_file, 1).
     if existing_titles and not has_incorrect_source_files:
-        scan_by_sf: dict[str, dict] = {}
+        scan_by_sf: dict[tuple[str, int], dict] = {}
         for t in scan_tracks:
-            sk = t.get("source_file") or t.get("track_id")
+            sk = title_key(t)
             if not sk:
                 continue
-            scan_by_sf[str(sk)] = t
+            scan_by_sf[sk] = t
 
         by_sf = {
-            str(x.source_file): x
+            title_key(x): x
             for x in existing_titles
             if getattr(x, "source_file", None)
         }
@@ -2297,7 +2403,7 @@ def _apply_scan_tracks(disc, scan_tracks: list[dict]):
         } - {None}
         for row in existing_titles:
             if (
-                str(getattr(row, "source_file", None) or "") not in scan_by_sf
+                title_key(row) not in scan_by_sf
                 and _normalize_optional_int(row.index) in scanned_indexes
             ):
                 row.index = None
@@ -2309,10 +2415,9 @@ def _apply_scan_tracks(disc, scan_tracks: list[dict]):
         )
         added = 0
         for t in scan_tracks:
-            sk = t.get("source_file") or t.get("track_id")
+            sk = title_key(t)
             if not sk:
                 continue
-            sk = str(sk)
             if sk in existing_sf:
                 continue
             oi = max_order + 1 + added
@@ -2347,13 +2452,12 @@ def _apply_scan_tracks(disc, scan_tracks: list[dict]):
         pass
     disc.titles = []
     disc.title_streams = []
-    scan_by_sf_replace: dict[str, dict] = {}
-    first_pos: dict[str, int] = {}
+    scan_by_sf_replace: dict[tuple[str, int], dict] = {}
+    first_pos: dict[tuple[str, int], int] = {}
     for i, t in enumerate(scan_tracks):
-        sk = t.get("source_file") or t.get("track_id")
+        sk = title_key(t)
         if not sk:
             continue
-        sk = str(sk)
         scan_by_sf_replace[sk] = t
         first_pos.setdefault(sk, i)
     ordered_sf = sorted(scan_by_sf_replace.keys(), key=lambda sf: first_pos[sf])

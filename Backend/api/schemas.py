@@ -1019,6 +1019,7 @@ class TitleLabel(BaseModel):
     track_id: Optional[str] = Field(None, description="MakeMKV track id / playlist filename")
     title_id: Optional[str] = Field(None, description="Alternate title identifier", alias="title_id")
     source_file: Optional[str] = None
+    angle: Optional[int] = Field(None, description="Angle of a multi-angle playlist; absent or 1 for an ordinary title")
     title: Optional[str] = None
     description: Optional[str] = Field(None, alias="description")
     comment: Optional[str] = None
@@ -1386,6 +1387,7 @@ class DiscTitleRecord(BaseModel):
     order_index: Optional[int] = None
     comment: Optional[str] = None
     source_file: Optional[str] = None
+    angle: int = 1
     segment_map: Optional[str] = None
     duration: Optional[float] = None
     duration_raw: Optional[str] = None

@@ -16,6 +16,7 @@
             {{ showIgnored ? 'Hide ignored' : 'Show ignored (' + ignoredCount + ')' }}
           </ui-btn>
         </div>
+        <ng-container *ngTemplateOutlet="angleCopyNote"></ng-container>
         <ng-container *ngFor="let t of getDisplayOrderedTitles(); trackBy: trackByTitleId">
           <!-- Dedupe siblings stay hidden from the rail entirely. They surface
                inside TitleEditor's DuplicateGroupPanel when the representative
@@ -28,7 +29,7 @@
                can confirm/override via the right-editor's Confirm-
                ignore button instead of having decoy candidates
                silently disappear. -->
-          <ng-container *ngIf="!isDedupeSibling(getTitleId(t)) && !isClaimedClip(t) && (showIgnored || !isUserIgnored(t))">
+          <ng-container *ngIf="!isDedupeSibling(getTitleId(t)) && !isClaimedClip(t) && (showIgnored || !isUserIgnored(t)) && !isFoldedAngle(t)">
             <app-title-row
               [attr.data-title-id]="getTitleId(t)"
               [attr.id]="'title-row-' + (getTitleId(t) || '')"
@@ -62,6 +63,8 @@
                      A's exploratory-rip-confirmed canonical. The
                      `Group of N` count goes in the tooltip so the row
                      stays uncluttered. -->
+                <!-- #904: which angle of a multi-angle playlist this row is. -->
+                <ui-pill *ngIf="angleLabel(t) as angleText" tone="slate" class="title-label-row-angle">{{ angleText }}</ui-pill>
                 <ui-pill
                   *ngIf="isMatchedCanonical(t)"
                   tone="emerald"
@@ -106,6 +109,13 @@
                 </span>
               </span>
             </app-title-row>
+
+            <!-- #904: the playlist's other angles, kept out of the way while
+                 they match angle 1 in length and tracks and none is selected. -->
+            <div class="title-label-angle-fold" *ngIf="foldedAnglesAfter(t) as moreAngles">
+              <span class="title-label-angle-fold-text">{{ angleFoldSummary(moreAngles) }}</span>
+              <ui-btn variant="ghost" (click)="toggleAngleFold(t)">{{ isAngleFoldOpen(t) ? 'Hide' : 'Show' }}</ui-btn>
+            </div>
 
             <!-- #797: clips inside a play-all wrapper that the user has
                  labelled. They stay in the wrapper's dedupe group but render
@@ -170,7 +180,13 @@
   
   <!-- Mobile: Card Layout — interleaved duplicate groups and singles -->
   <ng-container *ngIf="isMobile">
+    <ng-container *ngTemplateOutlet="angleCopyNote"></ng-container>
     <ng-container *ngFor="let row of titleListRows; let mi = index; trackBy: trackByTitleListRow">
+    <!-- #904: summary line for a playlist's unselected angles -->
+    <div class="title-label-angle-fold is-mobile" *ngIf="row.kind === 'angles'">
+      <span class="title-label-angle-fold-text">{{ angleFoldSummary(foldedAnglesAfter(row.title)) }}</span>
+      <ui-btn variant="ghost" (click)="toggleAngleFold(row.title)">{{ isAngleFoldOpen(row.title) ? 'Hide' : 'Show' }}</ui-btn>
+    </div>
     <!-- Ignored duplicate group on mobile: mirror single ignored card -->
     <div class="title-card"
          *ngIf="row.kind === 'group' && isDuplicateGroupIgnored(row.group)"
@@ -385,6 +401,7 @@
           {{ formatTimecode(row.title.duration) }}
           <ng-container *ngIf="row.title.size"> · {{ (row.title.size/1024/1024 | number:'1.0-0') }} MB</ng-container>
           <ng-container *ngIf="getChapterCount(row.title) as chapterCount"> · {{ chapterCount }} chapters</ng-container>
+          <ng-container *ngIf="angleLabel(row.title) as angleText"> · {{ angleText }}</ng-container>
         </span>
       </div>
       <app-metadata-tag-list
@@ -618,3 +635,11 @@
     (titlePatched)="onEditorPatch($event)">
   </app-preview-label-modal>
 </div>
+
+<!-- #904: shown above the list while an alternate angle is selected. -->
+<ng-template #angleCopyNote>
+  <div class="title-label-angle-note" *ngIf="alternateAngleSelected" role="note">
+    An alternate angle is selected, so this disc is copied one title at a time.
+    Ignored titles are not copied and can't be brought back after the copy.
+  </div>
+</ng-template>

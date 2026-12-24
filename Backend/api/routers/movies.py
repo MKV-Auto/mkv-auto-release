@@ -111,13 +111,9 @@ def get_movie(movie_id: str, db: Session = Depends(get_db)):
 @router.post("", response_model=MovieRecord)
 def create_movie(movie_data: MovieCreate, db: Session = Depends(get_db)):
     """Create a new movie."""
-    # Check for duplicate tmdb_id
+    # Check for a duplicate TMDB number + type (#959)
     if movie_data.tmdb_id:
-        existing = (
-            db.query(db_models.Movie)
-            .filter(db_models.Movie.tmdb_id == movie_data.tmdb_id)
-            .first()
-        )
+        existing = crud.find_movie_by_tmdb(db, movie_data.tmdb_id, movie_data.tmdb_type)
         if existing:
             raise HTTPException(400, detail=f"Movie with TMDB ID {movie_data.tmdb_id} already exists")
     
@@ -142,16 +138,15 @@ def update_movie(movie_id: str, movie_data: MovieUpdate, db: Session = Depends(g
     if not movie:
         raise HTTPException(404, detail="Movie not found")
     
-    # Check for duplicate tmdb_id if updating
-    if movie_data.tmdb_id and movie_data.tmdb_id != movie.tmdb_id:
-        existing = (
-            db.query(db_models.Movie)
-            .filter(db_models.Movie.tmdb_id == movie_data.tmdb_id)
-            .filter(db_models.Movie.id != movie_id)
-            .first()
+    # Check for a duplicate TMDB number + type when either is changing (#959)
+    new_tmdb_id = movie_data.tmdb_id if movie_data.tmdb_id is not None else movie.tmdb_id
+    new_tmdb_type = movie_data.tmdb_type if movie_data.tmdb_type is not None else movie.tmdb_type
+    if new_tmdb_id and (new_tmdb_id, new_tmdb_type) != (movie.tmdb_id, movie.tmdb_type):
+        existing = crud.find_movie_by_tmdb(
+            db, new_tmdb_id, new_tmdb_type, exclude_movie_id=movie_id
         )
         if existing:
-            raise HTTPException(400, detail=f"Movie with TMDB ID {movie_data.tmdb_id} already exists")
+            raise HTTPException(400, detail=f"Movie with TMDB ID {new_tmdb_id} already exists")
     
     if movie_data.name is not None:
         movie.name = movie_data.name
@@ -347,18 +342,15 @@ def lookup_movie(request: MovieLookupRequest, db: Session = Depends(get_db)):
         tmdb_type = parsed["type"]
         tmdb_id = parsed["id"]
         
-        # Check if movie already exists
-        existing = (
-            db.query(db_models.Movie)
-            .filter(db_models.Movie.tmdb_id == tmdb_id)
-            .first()
-        )
+        # Check if this title (number and type) already exists (#959)
+        existing = crud.find_movie_by_tmdb(db, tmdb_id, tmdb_type)
         if existing:
             return MovieCreate(
                 name=existing.name,
                 production_year=existing.production_year,
                 tmdb_id=existing.tmdb_id,
-                tmdb_type=existing.tmdb_type,
+                # A stored row with no type answers for the type the URL names.
+                tmdb_type=existing.tmdb_type or tmdb_type,
                 cover_url=existing.cover_url,
             )
 

@@ -1106,6 +1106,115 @@ describe('TitleLabelComponent', () => {
     });
   });
 
+  describe('multi-angle playlists (#904)', () => {
+    const angle = (n: number, extra: any = {}) => ({
+      title_id: `a${n}`,
+      title: n === 1 ? 'A New Hope' : '',
+      source_file: '00850.mpls',
+      angle: n,
+      duration: 7500,
+      type: n === 1 ? 'MainMovie' : 'ignore',
+      auto_type: n === 1 ? null : 'ignore',
+      ...extra,
+    });
+    const extra = { title_id: 'x1', title: 'Trailer', source_file: '00650.mpls', duration: 120, type: 'Extra' };
+    const rows = () => Array.from(fixture.nativeElement.querySelectorAll('app-title-row')) as HTMLElement[];
+    const foldLine = () => fixture.nativeElement.querySelector('.title-label-angle-fold') as HTMLElement | null;
+
+    it('folds unselected angles of equal length behind one line', () => {
+      setTitles([extra, angle(1), angle(2), angle(3)]);
+      fixture.detectChanges();
+
+      expect(rows().map((r) => r.getAttribute('data-title-id'))).toEqual(jasmine.arrayWithExactContents(['x1', 'a1']));
+      expect(foldLine()?.textContent).toContain('2 more angles · same length · not copied');
+    });
+
+    it('shows the angles when the line is opened, each with its angle number', () => {
+      setTitles([extra, angle(1), angle(2), angle(3)]);
+      fixture.detectChanges();
+      component.toggleAngleFold(component.titles[1]);
+      fixture.detectChanges();
+
+      expect(rows().length).toBe(4);
+      const text = fixture.nativeElement.textContent as string;
+      expect(text).toContain('Angle 1');
+      expect(text).toContain('Angle 3');
+      expect(foldLine()?.textContent).toContain('Hide');
+    });
+
+    it('lists angles in full when they differ in length', () => {
+      setTitles([angle(1), angle(2, { duration: 7300 })]);
+      fixture.detectChanges();
+
+      expect(rows().length).toBe(2);
+      expect(foldLine()).toBeNull();
+    });
+
+    it('does not label or fold a disc without angles', () => {
+      setTitles([extra, { title_id: 'm', title: 'Movie', source_file: '00800.mpls', duration: 7000, type: 'MainMovie' }]);
+      fixture.detectChanges();
+
+      expect(rows().length).toBe(2);
+      expect(foldLine()).toBeNull();
+      expect(fixture.nativeElement.textContent).not.toContain('Angle');
+      expect(component.alternateAngleSelected).toBeFalse();
+    });
+
+    it('selecting an angle gives it the type of angle 1 instead of clearing it', () => {
+      const second = angle(2);
+      setTitles([angle(1), second]);
+      spyOn(component.titlePatched, 'emit');
+      fixture.detectChanges();
+
+      expect(component.canUnignore(second)).toBeTrue();
+      component.markAsIgnore(second);
+
+      expect(second.type).toBe('MainMovie');
+      expect(component.titlePatched.emit).toHaveBeenCalledWith(
+        jasmine.objectContaining({ title_id: 'a2', type: 'MainMovie' }),
+      );
+    });
+
+    it('offers no selection once a copy ran without the angle', () => {
+      const second = angle(2, { index: 3 });
+      const third = angle(3, { index: 4 });
+      setTitles([angle(1), second, third]);
+      component.angleSelectionOpen = false;
+      component.copiedTitleIndexes = [2, 4];
+      spyOn(component.titlePatched, 'emit');
+      fixture.detectChanges();
+
+      expect(component.canUnignore(second)).toBeFalse();
+      expect(component.canUnignore(third)).toBeTrue();   // that copy named it
+
+      component.markAsIgnore(second);
+      expect(second.type).toBe('ignore');
+      expect(component.titlePatched.emit).not.toHaveBeenCalled();
+      expect(toastSpy.show).toHaveBeenCalledWith(jasmine.stringContaining("wasn't copied"), 'error', 6000);
+    });
+
+    it('says the copy runs one title at a time once an angle is selected', () => {
+      setTitles([angle(1), angle(2, { type: 'MainMovie', auto_type: 'ignore', user_type: 'MainMovie' })]);
+      fixture.detectChanges();
+
+      expect(component.alternateAngleSelected).toBeTrue();
+      expect(fixture.nativeElement.querySelector('.title-label-angle-note')?.textContent)
+        .toContain('copied one title at a time');
+    });
+
+    it('folds the angles on mobile too', () => {
+      setTitles([extra, angle(1), angle(2), angle(3)]);
+      fixture.detectChanges();
+      isMobile$.next(true);
+      fixture.detectChanges();
+
+      expect(component.titleListRows.map((r) => r.kind)).toEqual(
+        jasmine.arrayWithExactContents(['single', 'single', 'angles']),
+      );
+      expect(foldLine()?.textContent).toContain('2 more angles');
+    });
+  });
+
   describe('ungroup / set-primary identity (mkv-auto-release#8)', () => {
     // The workflow-context payload omitted disc_id on titles, so the handler
     // could not build a URL, returned early, and issued NO request — the

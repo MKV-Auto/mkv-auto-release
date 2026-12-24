@@ -47,6 +47,7 @@ from workers.tasks import (
 )
 from core.utils import is_dev_mode
 from core.title_type_normalize import normalize_title_type_for_api as _normalize_title_type
+from core.angles import title_angle
 from core.job_paths import JobPaths
 from core.preview_recovery import (
     PREVIEWS_AUTO_RECOVERY_MAX_ATTEMPTS,
@@ -2864,6 +2865,18 @@ def start_rip(req: JobCreate, db: Session = Depends(get_db)):
                     )
                     .all()
                 )
+                # Count only what this copy writes. "Copy all" skips alternate
+                # angles: nine 41 GB angles of one feature would otherwise ask
+                # for about 490 GB. A copy with an alternate angle selected
+                # runs per title and writes just the titles it names (#904).
+                from core.angles import rip_set_for_selected_angles, written_by_copy
+
+                angle_rip_set = rip_set_for_selected_angles(
+                    db.query(db_models.DiscTitle)
+                    .filter(db_models.DiscTitle.disc_id == disc_record.id)
+                    .all()
+                )
+                sized_rows = [row for row in sized_rows if written_by_copy(row, angle_rip_set)]
                 db_titles = {
                     str(row.index if row.index is not None else row.id): {"size": int(row.size)}
                     for row in sized_rows
@@ -7120,10 +7133,13 @@ def _build_labelform_from_job(job: db_models.Job) -> Dict[str, Any]:
         seen_sources = set()
         for title in disc.titles:
             src = title.source_file or f"title_{title.id}"
-            # Check if we already have this title (avoid duplicates)
-            if src not in seen_sources:
+            # Check if we already have this title (avoid duplicates). Each
+            # angle of a playlist is its own title (#904).
+            src_key = (src, title_angle(title))
+            if src_key not in seen_sources:
                 form["tracks"].append({
                     "source_file": src,
+                    "angle": title_angle(title),
                     "track_id": src,
                     "title_id": title.id,  # Include title_id for frontend
                     "title_seq": title.title_seq,
@@ -7141,7 +7157,7 @@ def _build_labelform_from_job(job: db_models.Job) -> Dict[str, Any]:
                     "duration": title.duration,
                     "size": title.size,
                 })
-                seen_sources.add(src)
+                seen_sources.add(src_key)
     
     # If no titles from database, fall back to disc_payload (legacy/initial state)
     if not form["tracks"]:
@@ -7571,6 +7587,7 @@ def get_job_workflow_context(job_id: str, db: Session = Depends(get_db), *, _pre
                     "disc_id": str(title.disc_id) if title.disc_id else None,
                     "title_seq": title.title_seq,
                     "segment_map": getattr(title, "segment_map", None),
+                    "angle": title_angle(title),
                     "index": title.index,
                     "order_index": title.order_index,
                     "title": title.title,

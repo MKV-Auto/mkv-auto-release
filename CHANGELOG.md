@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Alternate angles can be copied.** Some discs store more than one version of a title as angles of one playlist: Star Trek's remastered and original-effects episodes, or Star Wars' opening crawl in each language. The Titles step now lists every angle as its own title, marked "Angle 2", "Angle 3" and so on. Angles TheDiscDB names are labelled and copied. Angles nothing names stay unselected behind a "more angles" line; open it and un-ignore one to copy it. Select angles before the copy starts: MakeMKV's normal copy skips them, so MKV-Auto copies the disc one title at a time when one is selected. A disc that's already in MKV-Auto shows its angles after its next scan.
+
+### Fixed
+
+- **A series could turn into an unrelated movie when labelling.** TMDB numbers movies and TV shows separately, but MKV-Auto looked a title up by number alone. With The Empire Strikes Back (movie 1891) in the library, pasting the TMDB link for Rome (TV 1891) linked the disc to the film and switched it from Series to Movie. Titles are now matched by number and type, and a movie and a show with the same number can both be in the library.
+- **Reinserting a disc no longer clears its episode numbers.** Putting a disc back in after it was linked to a release, for example to retry a failed copy, blanked the season and episode number on every title, and each had to be typed again before the Titles step could be finished. A rescan now keeps the numbers already stored.
+
 ## [1.8.1] - 2026-12-21
 
 ### Added

@@ -20,6 +20,13 @@ from core.utils import (
     resolve_jobs_root,
     retrieve_discdb_data,
 )
+from core.angles import (
+    is_alternate_angle,
+    rip_set_for_selected_angles,
+    title_angle,
+    title_key,
+    written_by_copy,
+)
 from core.job_paths import JobPaths
 from core.makemkv_output import makemkv_mkv_rel_path_sort_key, sort_makemkv_mkv_filenames
 
@@ -597,6 +604,54 @@ def _mkv_file_sizes(workdir: Path) -> dict[str, int]:
 RIP_TITLE_ADDED_RE = re.compile(
     r'^MSG:330[78],\d+,\d+,"File (\d{5}\.(?:mpls|m2ts))(?: \(angle \d+\))? was added as title #(\d+)"'
 )
+# The angle number on a MSG 3308 line; absent on MSG 3307, which is angle 1.
+RIP_TITLE_ANGLE_RE = re.compile(r'^MSG:3308,\d+,\d+,"File \S+ \(angle (\d+)\) was added as title #')
+
+
+def rip_added_line_angle(line: str) -> int:
+    """Angle named by a rip log's "title added" line; 1 for an ordinary title."""
+    m = RIP_TITLE_ANGLE_RE.match(line or "")
+    return int(m.group(1)) if m else 1
+
+
+def _apply_selected_angles_to_rip_set(job, db, rip_set, mode: str, logger_) -> list[int] | None:
+    """Switch a copy to per-title mode when an alternate angle is selected (#904).
+
+    MakeMKV's "copy all" writes angle 1 of a multi-angle playlist and skips the
+    rest, so a selected alternate angle can only be copied by title number.
+    Decided here, when the copy starts, from the titles as they are now, and
+    stored on the job so verification and the API see the same list. A retry
+    decides again, including back to "copy all".
+
+    The only other writer of ``job.rip_set`` is the segment-reorder workflow,
+    which always sets ``segment_reorder_state``; such a job is left alone.
+    Returns the list to copy, or None for "copy all".
+    """
+    if mode != "copy" or getattr(job, "segment_reorder_state", None):
+        return rip_set
+    try:
+        titles = list(getattr(getattr(job, "disc", None), "titles", None) or [])
+    except Exception:
+        return rip_set
+    if not any(is_alternate_angle(t) for t in titles):
+        # No angles on this disc: nothing here decides how it is copied.
+        return rip_set
+    wanted = rip_set_for_selected_angles(titles)
+    if wanted == (rip_set or None):
+        return rip_set
+    try:
+        job.rip_set = wanted
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger_.warning("Could not store the per-title copy list for job %s: %s", job.id, exc)
+        return rip_set
+    if wanted:
+        logger_.info(
+            "Job %s: an alternate angle is selected, copying %d titles by number: %s",
+            job.id, len(wanted), wanted,
+        )
+    return wanted
 
 
 def _normalize_ripped_files_to_title_ids(
@@ -1254,15 +1309,16 @@ class JobTask(Task):
                         db_models.DiscTitle.disc_id == disc_id
                     ).all()
                     
-                    # Build source_file -> title_id and source_file -> comment (output_file) mappings
+                    # Build (source_file, angle) -> title_id and -> comment (output_file) mappings.
+                    # Each angle of a playlist writes its own file (#904).
                     source_to_title_id = {}
                     source_to_output = {}
                     for title in disc_titles:
                         if title.source_file:
                             if title.id:
-                                source_to_title_id[title.source_file] = str(title.id)
+                                source_to_title_id[title_key(title)] = str(title.id)
                             if title.comment:
-                                source_to_output[title.source_file] = title.comment
+                                source_to_output[title_key(title)] = title.comment
                     
                     # Find actual files on disk and map title_id -> relative path
                     # First try to match by comment (original MakeMKV output filename)
@@ -1422,15 +1478,16 @@ def gather_final_outputs(root: Path, final_paths: dict | None = None,
                     db_models.DiscTitle.disc_id == disc_id
                 ).all()
                 
-                # Build source_file -> title_id and source_file -> comment (output_file) mappings
+                # Build (source_file, angle) -> title_id and -> comment (output_file) mappings.
+                # Each angle of a playlist writes its own file (#904).
                 source_to_title_id = {}
                 source_to_output = {}
                 for title in disc_titles:
                     if title.source_file:
                         if title.id:
-                            source_to_title_id[title.source_file] = str(title.id)
+                            source_to_title_id[title_key(title)] = str(title.id)
                         if title.comment:
-                            source_to_output[title.source_file] = title.comment
+                            source_to_output[title_key(title)] = title.comment
                 
                 # Find actual files on disk and map title_id -> relative path
                 if source_to_output:
@@ -1672,17 +1729,20 @@ def _build_title_id_maps(job, disc_payload: dict) -> dict[str, Any]:
         titles = []
 
     id_to_title = {str(t.id): t for t in titles if getattr(t, "id", None)}
-    # Duplicate source_file: prefer lowest (index, order_index, id), not arbitrary dict order.
-    def _row_sort_key(t: Any) -> tuple[int, int, str]:
+    # A bare source_file means angle 1 (#904). Rows sharing a source_file AND an
+    # angle: prefer lowest (index, order_index, id), not arbitrary dict order.
+    def _row_sort_key(t: Any) -> tuple[int, int, int, str]:
         iv = getattr(t, "index", None)
         ov = getattr(t, "order_index", None)
         return (
+            title_angle(t),
             iv if isinstance(iv, int) else 999_999,
             ov if isinstance(ov, int) else 999_999,
             str(getattr(t, "id", "")),
         )
 
     source_to_id: dict[str, str] = {}
+    source_angle_to_id: dict[tuple[str, int], str] = {}
     for t in sorted(
         (x for x in titles if getattr(x, "source_file", None)),
         key=_row_sort_key,
@@ -1690,6 +1750,7 @@ def _build_title_id_maps(job, disc_payload: dict) -> dict[str, Any]:
         sf = str(t.source_file)
         if sf not in source_to_id:
             source_to_id[sf] = str(t.id)
+        source_angle_to_id.setdefault((sf, title_angle(t)), str(t.id))
     # MakeMKV index is not unique; only map indices that appear on exactly one title.
     index_counts: dict[str, int] = {}
     for t in titles:
@@ -1705,14 +1766,15 @@ def _build_title_id_maps(job, disc_payload: dict) -> dict[str, Any]:
         k = str(iv)
         if index_counts.get(k, 0) == 1:
             index_to_id[k] = str(t.id)
-    source_ids_by_file: dict[str, list[str]] = {}
+    # The angles of one playlist are distinct titles, not duplicates: only rows
+    # sharing a source_file and an angle make that file ambiguous.
+    source_ids_by_file: dict[tuple[str, int], list[str]] = {}
     for t in titles:
-        sf = getattr(t, "source_file", None)
-        if not sf:
+        key = title_key(t) if getattr(t, "source_file", None) else None
+        if not key:
             continue
-        sf = str(sf)
-        source_ids_by_file.setdefault(sf, []).append(str(t.id))
-    ambiguous_source_files = {sf for sf, ids in source_ids_by_file.items() if len(ids) > 1}
+        source_ids_by_file.setdefault(key, []).append(str(t.id))
+    ambiguous_source_files = {key[0] for key, ids in source_ids_by_file.items() if len(ids) > 1}
     if ambiguous_source_files:
         log.warning(
             "disc %s: duplicate disc_titles.source_file (%d files); migrate/dedupe recommended; "
@@ -1736,6 +1798,7 @@ def _build_title_id_maps(job, disc_payload: dict) -> dict[str, Any]:
     return {
         "id_to_title": id_to_title,
         "source_to_id": source_to_id,
+        "source_angle_to_id": source_angle_to_id,
         "index_to_id": index_to_id,
         "ambiguous_source_files": ambiguous_source_files,
         "output_to_title_key": output_to_title_key,
@@ -2503,6 +2566,11 @@ def rip_disc(
                 title_id_maps = _build_title_id_maps(job, job.disc_payload or {})
                 id_to_title = title_id_maps.get("id_to_title", {})
                 source_to_id = title_id_maps.get("source_to_id", {})
+                source_angle_to_id = title_id_maps.get("source_angle_to_id", {})
+                id_to_title_row = title_id_maps.get("id_to_title", {})
+                # The per-title list this copy runs with, set once it is decided
+                # below; None means "copy all".
+                copy_rip_set: dict[str, list[int] | None] = {"value": None}
                 index_to_id = title_id_maps.get("index_to_id", {})
                 ambiguous_source_files = title_id_maps.get("ambiguous_source_files") or set()
 
@@ -2927,9 +2995,19 @@ def rip_disc(
                     try:
                         idx = normalize_title_idx(int(tid))
                         # Filename is stable; index can collide across titles after rescans.
-                        title_id = source_to_id.get(fn)
+                        # Each angle of a playlist is its own title (#904); a disc
+                        # not rescanned since has only the one row per playlist.
+                        title_id = source_angle_to_id.get(
+                            (fn, rip_added_line_angle(line))
+                        ) or source_to_id.get(fn)
                         if not title_id and idx >= 0:
                             title_id = index_to_id.get(str(idx)) or index_to_id.get(str(idx + 1))
+                        if title_id and not written_by_copy(
+                            id_to_title_row.get(str(title_id)), copy_rip_set["value"]
+                        ):
+                            # MakeMKV lists every angle but this copy writes no
+                            # file for this one: it is not a title in progress.
+                            return
                         if title_id:
                             title_id = str(title_id)
                             if title_id not in per_title_progress:
@@ -3058,6 +3136,8 @@ def rip_disc(
                 rip_set = getattr(job, "rip_set", None)
                 if rip_set is not None and not isinstance(rip_set, list):
                     rip_set = None
+                rip_set = _apply_selected_angles_to_rip_set(job, db, rip_set, mode, func_logger)
+                copy_rip_set["value"] = rip_set or None
                 func_logger.debug("About to call disc.rip() job_id=%s disc_num=%s mount_point=%s mode=%s rip_workdir=%s rip_set=%s",
                                 job_id, disc_num, mount_point, mode, str(rip_workdir), rip_set)
                 # #541: persist rip_pid the moment makemkvcon is spawned so

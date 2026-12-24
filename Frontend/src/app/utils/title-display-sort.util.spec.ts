@@ -32,4 +32,13 @@ describe('sortTitlesForDisplay', () => {
     expect(ids.indexOf('b')).toBeLessThan(ids.indexOf('c'));
     expect(Math.abs(ids.indexOf('a') - ids.indexOf('b'))).toBe(1);
   });
+
+  it('lists the angles of one playlist in angle order (#904)', () => {
+    const angle = (n: number, size: number) => ({
+      title_id: `a${n}`, source_file: '00850.mpls', angle: n, duration: 7484, size, type: 'ignore',
+      segment_map: `${300 + n},301`,
+    });
+    const sorted = sortTitlesForDisplay([angle(3, 900), angle(1, 500), angle(2, 700)]);
+    expect(sorted.map((t: any) => t.angle)).toEqual([1, 2, 3]);
+  });
 });

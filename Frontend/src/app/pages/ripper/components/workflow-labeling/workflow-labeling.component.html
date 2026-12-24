@@ -358,6 +358,8 @@
             [dedupeGroups]="state.context.dedupeGroups || []"
             [discdbHit]="state.context.discdbResult === 'hit'"
             [matchedCanonicalIndex]="state.context.jobStatus?.segment_reorder_state?.matched_playlist_index ?? null"
+            [angleSelectionOpen]="state.context.jobStatus?.rip_state !== 'running' && state.context.jobStatus?.rip_state !== 'completed'"
+            [copiedTitleIndexes]="state.context.jobStatus?.rip_set ?? null"
             (labelChanged)="onTitlesChanged($event)"
             (titlePatched)="onTitlePatch($event)"
             (titleBatchPatched)="onTitleBatchPatch($event)"

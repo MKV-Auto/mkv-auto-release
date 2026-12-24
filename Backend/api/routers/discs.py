@@ -7,9 +7,10 @@ from pydantic import BaseModel, ValidationError
 from core.disc_cache import set as set_cached, get as get_cached
 from core.disc_manager import get_disc_info, refresh_disc_info, list_discs, get_cached_discs
 from core.disc_cache import get as cache_get
-from core.utils import get_disc_size_bytes_for_mount_point
+from core.utils import get_disc_size_bytes_for_mount_point, scan_track_angle
 from core.title_type_normalize import normalize_title_type_for_api as _normalize_title_type
 from core.duplicate_info import attach_duplicate_info
+from core.angles import is_alternate_angle, title_angle
 from core.job_paths import JobPaths
 from core.ffprobe_metadata import metadata_scan_to_summary
 from core.drive_manager_client import DriveManagerError
@@ -1843,7 +1844,8 @@ def get_disc_workflow_context_by_mount(
     if disc_record and disc_record.titles:
         for t in disc_record.titles:
             if t.source_file:
-                db_titles_by_source[t.source_file] = t
+                # Each angle of a playlist is its own title (#904).
+                db_titles_by_source[(t.source_file, title_angle(t))] = t
     
     # Extract from disc_info.titles (cache), map to DB title_id via source_file
     if disc_info.get("titles"):
@@ -1868,7 +1870,7 @@ def get_disc_workflow_context_by_mount(
                 if k not in ("title", "title_id", "title_seq")
             }
             # O(1) lookup instead of O(N) loop
-            mapped_title = db_titles_by_source.get(src)
+            mapped_title = db_titles_by_source.get((src, scan_track_angle(title_data)))
             if mapped_title:
                 titles_by_id[str(mapped_title.id)] = {
                     "src": str(mapped_title.id),
@@ -1892,6 +1894,7 @@ def get_disc_workflow_context_by_mount(
                     "source_file": src,
                     "title_id": title.id,
                     # segment_map omitted — use paginated endpoint with detail=full
+                    "angle": title_angle(title),
                     "index": title.index,
                     "order_index": title.order_index,
                     "title": title.title,
@@ -1929,6 +1932,7 @@ def get_disc_workflow_context_by_mount(
                 if title.description is not None:
                     existing["description"] = title.description
                 existing["type"] = _normalize_title_type(title.type)
+                existing["angle"] = title_angle(title)
                 # Carry the source-split + subsumption from the DB row.
                 existing.update(crud.title_provenance_payload(title))
                 existing["subsumed_by_title_id"] = getattr(title, "subsumed_by_title_id", None)
@@ -2322,7 +2326,8 @@ def get_disc_workflow_context_by_id(
                     # Exclude title field from cache data - database will provide it if available
                     title_data_no_title = {k: v for k, v in title_data.items() if k != "title"}
                     
-                    titles_by_src[src] = title_data_no_title
+                    # Each angle of a playlist is its own title (#904).
+                    titles_by_src[(src, scan_track_angle(title_data))] = title_data_no_title
                     disc_info_titles_count += 1
         elif isinstance(titles_data, list):
             # List format: [{source_file: "...", ...}, ...]
@@ -2336,7 +2341,7 @@ def get_disc_workflow_context_by_id(
                         # Exclude title field from cache data - database will provide it if available
                         title_data_no_title = {k: v for k, v in title_data.items() if k != "title"}
                         
-                        titles_by_src[src] = title_data_no_title
+                        titles_by_src[(src, scan_track_angle(title_data))] = title_data_no_title
                         disc_info_titles_count += 1
     
     # Then, PRIORITIZE disc_record.titles (database records) - these have user edits
@@ -2349,9 +2354,10 @@ def get_disc_workflow_context_by_id(
             src = title.source_file or f"title_{title.id}"
             db_titles_count += 1
             # Database records override cache - user edits are saved here
-            if src in titles_by_src:
+            src_key = (src, title_angle(title))
+            if src_key in titles_by_src:
                 db_titles_matched += 1
-                cache_fields = titles_by_src[src]
+                cache_fields = titles_by_src[src_key]
                 titles_by_id[title_id] = {
                     **cache_fields,
                     "src": title_id,
@@ -2403,6 +2409,7 @@ def get_disc_workflow_context_by_id(
             existing["metadata_scan"] = meta
             existing["metadata_summary"] = metadata_scan_to_summary(meta) if meta else None
             existing["segment_map"] = getattr(title, "segment_map", None)
+            existing["angle"] = title_angle(title)
             # Source-split + subsumption for the titles-step chip system.
             existing.update(crud.title_provenance_payload(title))
             existing["subsumed_by_title_id"] = getattr(title, "subsumed_by_title_id", None)
@@ -2410,7 +2417,7 @@ def get_disc_workflow_context_by_id(
             existing["obfuscation_reason"] = getattr(title, "obfuscation_reason", None)
             existing["force_independent_group"] = bool(getattr(title, "force_independent_group", False))
             # Add new title from database (not in cache)
-            if src not in titles_by_src:
+            if src_key not in titles_by_src:
                 db_titles_added += 1
                 meta = getattr(title, "metadata_scan", None)
                 titles_by_id[title_id] = {
@@ -2419,6 +2426,7 @@ def get_disc_workflow_context_by_id(
                     "title_id": title.id,
                     "title_seq": title.title_seq,
                     "segment_map": getattr(title, "segment_map", None),
+                    "angle": title_angle(title),
                     "title": title.title,
                     "description": title.description,
                     "type": _normalize_title_type(title.type),
@@ -2752,6 +2760,7 @@ def get_disc_titles(
             "title": t.title,
             "type": t.type,
             "source_file": t.source_file,
+            "angle": title_angle(t),
             "duration": t.duration,
             "duration_raw": t.duration_raw,
             "size": t.size,
@@ -2848,6 +2857,26 @@ def assert_title_patch_allowed(job, title, field_names) -> None:
     rip_set = getattr(job, "rip_set", None)
     rip_state = getattr(job, "rip_state", None)
     currently_ignored = (str(getattr(title, "type", "") or "").strip().lower() == "ignore")
+    if (
+        currently_ignored
+        and is_alternate_angle(title)
+        and not (isinstance(rip_set, list) and rip_set)
+        and rip_state in ("running", "completed")
+    ):
+        # "Copy all" never writes an alternate angle, so this one has no file.
+        # It can be selected before a copy starts, which then runs per title.
+        raise HTTPException(
+            409,
+            detail={
+                "error_code": "angle_not_copied",
+                "message": (
+                    "This angle wasn't copied: an alternate angle is only copied "
+                    "when it's selected before the copy starts. Finish or dismiss "
+                    "this disc, then select the angle and copy the disc again."
+                ),
+                "rip_state": rip_state,
+            },
+        )
     if (
         currently_ignored
         and isinstance(rip_set, list)
@@ -4027,14 +4056,11 @@ def create_movie_for_disc(
     if not disc:
         raise HTTPException(404, detail="Disc not found")
 
-    # Reuse an existing movie when the tmdb_id matches; otherwise create.
+    # Reuse an existing movie when the TMDB number and type match; otherwise
+    # create. The number alone can name an unrelated title (#959).
     movie = None
     if movie_data.tmdb_id:
-        movie = (
-            db.query(db_models.Movie)
-            .filter(db_models.Movie.tmdb_id == movie_data.tmdb_id)
-            .first()
-        )
+        movie = crud.find_movie_by_tmdb(db, movie_data.tmdb_id, movie_data.tmdb_type)
     if movie is None:
         movie = db_models.Movie(
             name=movie_data.name,

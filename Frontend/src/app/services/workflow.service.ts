@@ -2335,7 +2335,8 @@ export class WorkflowService implements OnDestroy {
   private toastPipelineLockIfAny(err: any): void {
     const detail = err?.error?.detail;
     if (err?.status === 409 && detail && typeof detail === 'object' &&
-        (detail.error_code === 'labels_locked' || detail.error_code === 'type_change_locked')) {
+        (detail.error_code === 'labels_locked' || detail.error_code === 'type_change_locked' ||
+         detail.error_code === 'angle_not_copied')) {
       this.toastSvc.show(detail.message || 'Title edits are locked at this pipeline stage', 'error', 5000);
     }
   }

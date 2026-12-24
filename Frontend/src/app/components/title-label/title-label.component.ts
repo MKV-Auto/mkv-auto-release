@@ -37,6 +37,15 @@ import {
   TITLE_TYPE_SELECT_OPTIONS,
 } from '../../constants/title-type-options';
 import { formatTimecode } from '../../utils/timecode.util';
+import {
+  AngleGroup,
+  buildAngleGroups,
+  hasSelectedAlternateAngle,
+  isAlternateAngle,
+  titleAngle,
+  typeForSelectedAngle,
+  unselectedAlternateAngles,
+} from '../../utils/title-angles.util';
 
 /** Title labeling step (template: TitlesStep.tsx / TitleCard.tsx). Duplicate group UI when backend provides title duplicate_info. */
 @Component({
@@ -99,6 +108,11 @@ export class TitleLabelComponent implements OnChanges, OnInit, OnDestroy {
    * (Path A's confirmation overrides the scan-time flag).
    */
   @Input() matchedCanonicalIndex: number | null = null;
+  /** False once the disc's copy has started: an alternate angle can then be
+   * selected only if that copy named it (#904). */
+  @Input() angleSelectionOpen = true;
+  /** MakeMKV title numbers a per-title copy named (`job.rip_set`), if any. */
+  @Input() copiedTitleIndexes: number[] | null = null;
   /** Forwarded to each title-row's chip system. Determines whether
    * `auto_type` renders as "DiscDB" (true) or "Pending Review"
    * (false — auto came from scan defaults / dedupe consensus /
@@ -154,7 +168,15 @@ export class TitleLabelComponent implements OnChanges, OnInit, OnDestroy {
   titleListRows: Array<
     | { kind: 'group'; group: { groupId: string; titles: any[] } }
     | { kind: 'single'; title: any }
+    | { kind: 'angles'; title: any }
   > = [];
+
+  /** Playlists with more than one angle, by source file (#904). */
+  angleGroups = new Map<string, AngleGroup>();
+  /** Source files whose unselected angles the user has opened. */
+  expandedAnglePlaylists = new Set<string>();
+  /** True when an alternate angle is selected: the copy then runs title by title. */
+  alternateAngleSelected = false;
 
   /** Desktop: which duplicate groups are expanded (default: expanded when first seen). */
   expandedGroups = new Set<string>();
@@ -632,6 +654,59 @@ export class TitleLabelComponent implements OnChanges, OnInit, OnDestroy {
     return count;
   }
 
+  // ── Angles (#904) ────────────────────────────────────────────────────────
+
+  angleGroupOf(title: any): AngleGroup | undefined {
+    return this.angleGroups.get((title?.source_file || '').toString());
+  }
+
+  /** Whether an unselected alternate angle can still be selected: before the
+   * copy starts, or afterwards when that copy wrote a file for it. */
+  canSelectAngle(title: any): boolean {
+    if (this.angleSelectionOpen) return true;
+    const index = Number(title?.index);
+    return Number.isInteger(index) && (this.copiedTitleIndexes || []).includes(index);
+  }
+
+  /** "Angle N" for a title of a multi-angle playlist; null for every other title. */
+  angleLabel(title: any): string | null {
+    return this.angleGroupOf(title) ? `Angle ${titleAngle(title)}` : null;
+  }
+
+  /** True for an unselected alternate angle hidden behind its playlist's summary line. */
+  isFoldedAngle(title: any): boolean {
+    const group = this.angleGroupOf(title);
+    if (!group || !group.alike) return false;
+    if (!isAlternateAngle(title) || !this.isIgnored(title)) return false;
+    return !this.expandedAnglePlaylists.has(group.sourceFile);
+  }
+
+  /** Number of unselected alternate angles summarised under this row; 0 when
+   * this row is not the first angle of a foldable playlist. */
+  foldedAnglesAfter(title: any): number {
+    const group = this.angleGroupOf(title);
+    if (!group || !group.alike) return 0;
+    if (this.getTitleId(group.titles[0]) !== this.getTitleId(title)) return 0;
+    return unselectedAlternateAngles(group).length;
+  }
+
+  angleFoldSummary(count: number): string {
+    return `${count} more angle${count === 1 ? '' : 's'} · same length · not copied`;
+  }
+
+  isAngleFoldOpen(title: any): boolean {
+    return this.expandedAnglePlaylists.has((title?.source_file || '').toString());
+  }
+
+  toggleAngleFold(title: any): void {
+    const src = (title?.source_file || '').toString();
+    if (!src) return;
+    if (this.expandedAnglePlaylists.has(src)) this.expandedAnglePlaylists.delete(src);
+    else this.expandedAnglePlaylists.add(src);
+    this.titleListRows = this.computeTitleListRows();
+    this.cdr.markForCheck();
+  }
+
   /** Toggle Show ignored on/off. Bound to the ghost button in the template. */
   toggleShowIgnored(): void {
     this.showIgnored = !this.showIgnored;
@@ -1022,8 +1097,20 @@ export class TitleLabelComponent implements OnChanges, OnInit, OnDestroy {
     } else {
       const currentType = (title.type || '').toString().toLowerCase();
       const singleWasIgnore = currentType === 'ignore';
+      if (singleWasIgnore && isAlternateAngle(title) && !this.canSelectAngle(title)) {
+        this.toast.show(
+          "This angle wasn't copied: an alternate angle is only copied when it's selected before the copy starts.",
+          'error',
+          6000,
+        );
+        return;
+      }
       if (currentType === 'ignore') {
-        title.type = '';
+        // Clearing the type would fall back to the automatic "ignore" an
+        // alternate angle starts with; selecting one takes angle 1's type.
+        title.type = isAlternateAngle(title)
+          ? typeForSelectedAngle(this.angleGroupOf(title), 'Extra')
+          : '';
       } else {
         title.type = 'ignore';
         this.clearIgnoredFieldsInMemory(title);
@@ -1149,6 +1236,8 @@ export class TitleLabelComponent implements OnChanges, OnInit, OnDestroy {
       }
     }
     this.singleTitles = this.computeSingleTitles();
+    this.angleGroups = buildAngleGroups(this.titles);
+    this.alternateAngleSelected = hasSelectedAlternateAngle(this.titles);
     this.titleListRows = this.computeTitleListRows();
     this.cleanupRetryingPreviews();
     this.autoSelectFirstTitleIfNeeded();
@@ -1158,6 +1247,7 @@ export class TitleLabelComponent implements OnChanges, OnInit, OnDestroy {
   private computeTitleListRows(): Array<
     | { kind: 'group'; group: { groupId: string; titles: any[] } }
     | { kind: 'single'; title: any }
+    | { kind: 'angles'; title: any }
   > {
     const ordered = this.getDisplayOrderedTitles();
     const emittedGroups = new Set<string>();
@@ -1172,6 +1262,7 @@ export class TitleLabelComponent implements OnChanges, OnInit, OnDestroy {
     const rows: Array<
       | { kind: 'group'; group: { groupId: string; titles: any[] } }
       | { kind: 'single'; title: any }
+      | { kind: 'angles'; title: any }
     > = [];
     // Mobile parity with the desktop rail: hide subsumed m2ts (folded under
     // their wrapper in `dedupeGroups[].sibling_title_ids`) and any title
@@ -1186,12 +1277,16 @@ export class TitleLabelComponent implements OnChanges, OnInit, OnDestroy {
         if (!emittedGroups.has(gid)) {
           rows.push({ kind: 'group', group: memberGroup });
           emittedGroups.add(gid);
+          if (this.foldedAnglesAfter(t) > 0) rows.push({ kind: 'angles', title: t });
         }
         continue;
       }
       if (isComponentClip(t)) continue;
       if (tid && dedupeSiblingIds.has(tid)) continue;
+      // Unselected alternate angles sit behind their playlist's summary line (#904).
+      if (this.isFoldedAngle(t)) continue;
       rows.push({ kind: 'single', title: t });
+      if (this.foldedAnglesAfter(t) > 0) rows.push({ kind: 'angles', title: t });
     }
     return rows;
   }
@@ -1378,10 +1473,13 @@ export class TitleLabelComponent implements OnChanges, OnInit, OnDestroy {
   /** Arrow so *ngFor trackBy keeps component `this` (template passes the fn unbound). */
   trackByTitleListRow = (
     index: number,
-    row: { kind: 'group' | 'single'; group?: { groupId: string }; title?: any }
+    row: { kind: 'group' | 'single' | 'angles'; group?: { groupId: string }; title?: any }
   ): string => {
     if (row.kind === 'group' && row.group) {
       return `g:${row.group.groupId}`;
+    }
+    if (row.kind === 'angles') {
+      return `a:${this.getTitleId(row.title) ?? index}`;
     }
     return `s:${this.getTitleId(row.title) ?? index}`;
   };
@@ -1568,6 +1666,9 @@ export class TitleLabelComponent implements OnChanges, OnInit, OnDestroy {
    * and the editor's banner points at the type picker instead. */
   canUnignore(title: any): boolean {
     if (!this.isIgnored(title)) return false;
+    // An alternate angle is selected with an explicit type, so the toggle
+    // works, as long as this angle has (or can still get) a file.
+    if (isAlternateAngle(title)) return this.canSelectAngle(title);
     return (title?.auto_type || '').toString().toLowerCase() !== 'ignore';
   }
 

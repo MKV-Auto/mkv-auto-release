@@ -250,3 +250,44 @@ def test_ops_route_enforces_guard(client, test_db):
     )
     assert resp.status_code == 409, resp.text
     assert resp.json()["detail"]["error_code"] == "labels_locked"
+
+
+# --- #904: alternate angles -------------------------------------------------
+# "Copy all" never writes an alternate angle, so selecting one after such a
+# copy would leave a title with no file. Before the copy it is the way to ask
+# for the angle.
+
+def test_alternate_angle_can_be_selected_before_the_copy(client, test_db):
+    with test_db() as session:
+        disc_id, title_id = _seed(
+            session,
+            job_kwargs={"rip_state": "pending", "rip_set": None},
+            title_kwargs={"type": "ignore", "angle": 2, "index": 1},
+        )
+    resp = _patch_title(client, disc_id, title_id, type="movie")
+    assert resp.status_code == 200, resp.text
+
+
+def test_alternate_angle_cannot_be_selected_after_a_copy_all(client, test_db):
+    with test_db() as session:
+        disc_id, title_id = _seed(
+            session,
+            job_kwargs={"rip_state": "completed", "rip_set": None},
+            title_kwargs={"type": "ignore", "angle": 2, "index": 1},
+        )
+    resp = _patch_title(client, disc_id, title_id, type="movie")
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["error_code"] == "angle_not_copied"
+    # Renaming it is still fine.
+    assert _patch_title(client, disc_id, title_id, title="French crawl").status_code == 200
+
+
+def test_alternate_angle_copied_by_title_can_be_reselected(client, test_db):
+    with test_db() as session:
+        disc_id, title_id = _seed(
+            session,
+            job_kwargs={"rip_state": "completed", "rip_set": [0, 1]},
+            title_kwargs={"type": "ignore", "angle": 2, "index": 1},
+        )
+    resp = _patch_title(client, disc_id, title_id, type="movie")
+    assert resp.status_code == 200, resp.text

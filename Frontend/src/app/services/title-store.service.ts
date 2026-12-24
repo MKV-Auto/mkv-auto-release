@@ -323,7 +323,8 @@ export class TitleStore {
 
     // #363 H1: pipeline-guard rejections — toast once.
     const lockedResults = results.filter(
-      r => !r?.success && (r?.error_code === 'labels_locked' || r?.error_code === 'type_change_locked'),
+      r => !r?.success && (r?.error_code === 'labels_locked' || r?.error_code === 'type_change_locked' ||
+        r?.error_code === 'angle_not_copied'),
     );
     if (lockedResults.length > 0) {
       const msg = (lockedResults[0] as any)?.error || 'Title edits are locked at this pipeline stage';

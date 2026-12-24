@@ -78,6 +78,14 @@ function compareTitles(
   const bDuration = durationVal(b);
   if (aDuration !== bDuration) return bDuration - aDuration;
 
+  // Angles of one playlist share a length; list them in angle order (#904)
+  // instead of by their near-identical sizes.
+  if (a?.source_file && a.source_file === b?.source_file) {
+    const aAngle = Number(a?.angle) || 1;
+    const bAngle = Number(b?.angle) || 1;
+    if (aAngle !== bAngle) return aAngle - bAngle;
+  }
+
   const aSize = sizeVal(a);
   const bSize = sizeVal(b);
   if (aSize !== bSize) return bSize - aSize;

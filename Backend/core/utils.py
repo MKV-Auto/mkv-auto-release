@@ -1437,11 +1437,31 @@ def _trace(msg: str, *args):
         parse_logger.debug(msg, *args)
 
 
+def scan_track_angle(track: dict | None) -> int:
+    """Angle number of a parsed scan title: 1 unless MakeMKV reported another.
+
+    Only titles of a multi-angle playlist carry ``angle`` (TINFO attribute 15);
+    every other title is angle 1.
+    """
+    try:
+        angle = int((track or {}).get("angle") or 1)
+    except (TypeError, ValueError):
+        return 1
+    return angle if angle >= 1 else 1
+
+
 def parse_title_metadata(log: str) -> list[dict]:
     """
     Parse MakeMKV info log for per-title metadata (playlist/file, duration, size, display size, segment map, comment, language, chapters)
     and per-stream details from SINFO blocks.
     Returns a list of dicts keyed by title_id/track_id (playlist filename) when available.
+
+    A multi-angle playlist yields one title per angle: same ``source_file``,
+    its own ``index``, ``segment_map`` and ``angle`` (#904). MSG:3308, which
+    announces each angle, is deliberately not parsed here: its fields are
+    ``"<file>","<title#>","<angle>"``, so the MSG:3307 pattern would read the
+    angle as the title number, and its flag bit is set on every angle of a
+    genuine feature, which would mark it as a likely decoy.
     """
     file_map = parse_log(log)
     titles: dict[int, dict] = {}
@@ -1518,6 +1538,14 @@ def parse_title_metadata(log: str) -> list[dict]:
         elif code == 10:  # display size
             meta["display_size"] = val.strip()
             _trace("TINFO:%s,10 -> display_size=%s", tid, meta["display_size"])
+        elif code == 15:  # angle number, present only on a multi-angle playlist's titles
+            try:
+                angle = int(val.strip())
+            except ValueError:
+                angle = 0
+            if angle >= 1:
+                meta["angle"] = angle
+                _trace("TINFO:%s,15 -> angle=%s", tid, angle)
         elif code == 16:  # playlist filename
             meta["track_id"] = val.strip() or meta.get("track_id")
             meta["title_id"] = meta.get("track_id")
@@ -2275,6 +2303,49 @@ def _extract_discdb_boxset_payload(release: dict) -> dict | None:
     }
 
 
+def build_discdb_track_mapping(title_list: list[dict]) -> dict:
+    """Map sourceFile -> metadata only. Omit DiscDB order/index fields — MakeMKV scan owns index."""
+    from core.angles import add_discdb_track, finish_discdb_tracks
+
+    mapping: dict = {}
+    # A playlist TheDiscDB lists more than once is a set of angles. Every
+    # listing counts, named or not, so each angle keeps its place.
+    listings: dict = {}
+    for t in title_list or []:
+        if t.get("sourceFile"):
+            listings[t.get("sourceFile")] = listings.get(t.get("sourceFile"), 0) + 1
+    for t in title_list or []:
+        if t.get("itemType") == "" and listings.get(t.get("sourceFile"), 0) > 1:
+            add_discdb_track(mapping, t.get("sourceFile"), {
+                "type": None, "season": None, "episode": None,
+                "format": t.get("format"), "episode_name": None, "title": None,
+            }, t.get("segmentMap"), t.get("index"))
+            continue
+        if t.get("itemType") != "":
+            sf = t.get("sourceFile")
+            if not sf:
+                continue
+            logger.debug("DiscDB title item: %s", t.get("item"))
+            item_title = t.get("item", {}).get("title")
+            top_title = t.get("title")
+            eff = None
+            if top_title is not None and str(top_title).strip():
+                eff = str(top_title).strip()
+            elif item_title is not None and str(item_title).strip():
+                eff = str(item_title).strip()
+            # A playlist listed once is stored as before; one listed per
+            # angle becomes an angle set (core/angles.py, #904).
+            add_discdb_track(mapping, sf, {
+                "type": t.get("itemType"),
+                "season": t.get("season"),
+                "episode": t.get("episode"),
+                "format": t.get("format"),
+                "episode_name": eff,
+                "title": eff,
+            }, t.get("segmentMap"), t.get("index"))
+    return finish_discdb_tracks(mapping)
+
+
 def parse_discdb_data(raw: dict, target_hash: str | None = None):
     """
     Extract movie name and mapping of sourceFile -> {season, episode, format, episode_name}.
@@ -2348,31 +2419,7 @@ def parse_discdb_data(raw: dict, target_hash: str | None = None):
     # Use original_year (from mediaItem) or release_year as production_year for movie lookup
     production_year = orig_year or release_year
 
-    def _build_tracks(title_list: list[dict]) -> dict:
-        """Map sourceFile -> metadata only. Omit DiscDB order/index fields — MakeMKV scan owns index."""
-        mapping: dict = {}
-        for t in title_list or []:
-            if t.get("itemType") != "":
-                sf = t.get("sourceFile")
-                if not sf:
-                    continue
-                logger.debug("DiscDB title item: %s", t.get("item"))
-                item_title = t.get("item", {}).get("title")
-                top_title = t.get("title")
-                eff = None
-                if top_title is not None and str(top_title).strip():
-                    eff = str(top_title).strip()
-                elif item_title is not None and str(item_title).strip():
-                    eff = str(item_title).strip()
-                mapping[sf] = {
-                    "type": t.get("itemType"),
-                    "season": t.get("season"),
-                    "episode": t.get("episode"),
-                    "format": t.get("format"),
-                    "episode_name": eff,
-                    "title": eff,
-                }
-        return mapping
+    _build_tracks = build_discdb_track_mapping
 
     release_discs: list[dict] = []
     disc_slug = release_slug

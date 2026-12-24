@@ -14,6 +14,7 @@ from sqlalchemy import (
     Boolean,
     Float,
     BigInteger,
+    SmallInteger,
     Index,
 )
 from sqlalchemy.ext.hybrid import hybrid_property
@@ -27,11 +28,16 @@ def _uuid_str():
 
 class Movie(Base):
     __tablename__ = "movies"
+    # TMDB numbers movies and TV shows separately: movie/1891 and tv/1891 are
+    # different titles, so the number is unique only within its type (#959).
+    __table_args__ = (
+        UniqueConstraint("tmdb_id", "tmdb_type", name="uq_movies_tmdb_id_type"),
+    )
 
     id = Column(String, primary_key=True, default=_uuid_str)
     name = Column(String, nullable=False)
     production_year = Column(Integer, nullable=True)
-    tmdb_id = Column(String, nullable=True, unique=True)
+    tmdb_id = Column(String, nullable=True)
     tmdb_type = Column(String, nullable=True)  # "movie" or "tv"
     cover_url = Column(Text, nullable=True)  # TMDB poster URL
     cover_path = Column(Text, nullable=True)  # Local file path after download
@@ -272,9 +278,11 @@ class TitleStream(Base):
 
 class DiscTitle(Base):
     __tablename__ = "disc_titles"
-    # One row per (disc_id, source_file). MakeMKV index is mutable across rescans; merge on source_file.
+    # One row per (disc_id, source_file, angle). MakeMKV index is mutable across
+    # rescans; merge on (source_file, angle). A playlist with several angles has
+    # one row per angle (#904); every other title is angle 1.
     __table_args__ = (
-        UniqueConstraint("disc_id", "source_file", name="uq_disc_titles_disc_sourcefile"),
+        UniqueConstraint("disc_id", "source_file", "angle", name="uq_disc_titles_disc_sourcefile_angle"),
     )
 
     id = Column(String, primary_key=True, default=_uuid_str)
@@ -282,6 +290,11 @@ class DiscTitle(Base):
     index = Column(Integer, nullable=True)
     comment = Column(Text, nullable=True)
     source_file = Column(String, nullable=True)
+    # Angle number within the playlist (MakeMKV TINFO attribute 15); 1 for a
+    # single-angle title. Angle 1 is what "copy all" writes. An alternate angle
+    # (angle > 1) starts out ignored and is copied only once it is un-ignored,
+    # which switches the job to a per-title copy (core/angles.py).
+    angle = Column(SmallInteger, nullable=False, default=1, server_default=text("1"))
     segment_map = Column(String, nullable=True)
     duration = Column(Float, nullable=True)
     duration_raw = Column(String, nullable=True)

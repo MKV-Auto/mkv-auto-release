@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 
+from core.angles import discdb_entry_for_title
 from core.title_type_normalize import normalize_title_type_for_storage as _canonical_title_type
 
 log = logging.getLogger(__name__)
@@ -37,9 +38,6 @@ def merge_discdb_enrichment_into_titles(
     if not titles or not discdb_tracks:
         return titles or []
 
-    by_source: dict[str, dict] = {}
-    by_basename: dict[str, dict] = {}
-
     def _norm_source(val: str | None) -> str | None:
         if not val:
             return None
@@ -51,44 +49,50 @@ def merge_discdb_enrichment_into_titles(
         s = str(val).replace("\\", "/")
         return s.rsplit("/", 1)[-1]
 
-    for t in titles:
-        src = _norm_source(t.get("source_file") or t.get("track_id") or t.get("title_id"))
-        if src:
-            by_source[src] = t
-            base = _basename(src)
-            if base:
-                by_basename.setdefault(base, t)
-
-    def _find_local_for_discdb(sf: str | None) -> dict | None:
-        if not sf:
-            return None
+    # TheDiscDB key for a local playlist: exact name first, then basename.
+    key_by_source: dict[str, str] = {}
+    key_by_basename: dict[str, str] = {}
+    for sf in discdb_tracks:
         sf_norm = _norm_source(sf)
         if not sf_norm:
-            return None
-        if sf_norm in by_source:
-            return by_source[sf_norm]
+            continue
+        key_by_source.setdefault(sf_norm, sf)
         base = _basename(sf_norm)
-        if base and base in by_basename:
-            return by_basename[base]
-        return None
+        if base:
+            key_by_basename.setdefault(base, sf)
 
-    unmatched: list[tuple[str | None, dict]] = []
+    def _discdb_key_for_local(t: dict) -> str | None:
+        src = _norm_source(t.get("source_file") or t.get("track_id") or t.get("title_id"))
+        if not src:
+            return None
+        if src in key_by_source:
+            return key_by_source[src]
+        return key_by_basename.get(_basename(src) or "")
 
     enriched: list[dict] = []
     for t in titles:
         enriched.append(dict(t))
 
+    # Each angle of a multi-angle playlist takes TheDiscDB's entry for its own
+    # segment map; a playlist TheDiscDB lists once labels angle 1 only (#904).
     enrichment_by_id: dict[int, dict] = {}
-    for sf, payload in (discdb_tracks or {}).items():
-        local = _find_local_for_discdb(sf)
-        if not local:
-            unmatched.append((sf, payload))
+    matched_keys: set[str] = set()
+    for t in titles:
+        key = _discdb_key_for_local(t)
+        if key is None:
             continue
-        pl = dict(payload) if isinstance(payload, dict) else {}
-        pl.pop("index", None)
-        pl.pop("order", None)
-        pl.pop("Order", None)
-        enrichment_by_id[id(local)] = pl
+        matched_keys.add(key)
+        payload = discdb_entry_for_title(discdb_tracks, key, t)
+        if not isinstance(payload, dict):
+            continue
+        pl = dict(payload)
+        for dropped in ("index", "order", "Order", "angles", "angle", "segment_map"):
+            pl.pop(dropped, None)
+        enrichment_by_id[id(t)] = pl
+
+    unmatched: list[tuple[str | None, dict]] = [
+        (sf, payload) for sf, payload in discdb_tracks.items() if sf not in matched_keys
+    ]
 
     for idx, t in enumerate(enriched):
         payload = enrichment_by_id.get(id(titles[idx]))

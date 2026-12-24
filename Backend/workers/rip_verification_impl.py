@@ -9,6 +9,7 @@ import re
 import time
 from typing import Any
 
+from core.angles import titles_expected_from_copy
 from workers.rip_raw_ready import mkv_sizes_by_relpath, probe_ripped_mkvs_ready, wait_ripped_mkvs_quiescent
 
 log = logging.getLogger(__name__)
@@ -132,7 +133,12 @@ def run_rip_verification_for_job(job_task: Any, job_id: str) -> None:
                 order_key = order_val if isinstance(order_val, int) else 9999
                 return (index_key, order_key)
 
-            titles_sorted = sorted(id_to_title.values(), key=_title_sort_key)
+            # Expect a file only for the titles this copy writes: "copy all"
+            # skips alternate angles, and a per-title copy chosen for selected
+            # angles writes just the titles it names (#904).
+            titles_sorted = sorted(
+                titles_expected_from_copy(id_to_title.values(), job), key=_title_sort_key
+            )
             title_keys = [str(t.id) for t in titles_sorted if getattr(t, "id", None)]
 
         needs_label = bool((job.disc_payload or {}).get("label_required")) and not bool(

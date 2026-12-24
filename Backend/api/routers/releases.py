@@ -56,7 +56,8 @@ from api.schemas import (
     TitleSummary,
 )
 from fastapi.responses import JSONResponse
-from core.utils import build_release_slug, get_mkvauto_root, slugify, is_dev_mode, get_export_root
+from core.angles import title_angle, title_key
+from core.utils import build_release_slug, get_mkvauto_root, slugify, is_dev_mode, get_export_root, scan_track_angle
 from core.job_paths import JobPaths
 from core.devmode import validate_against_repo, REPORT_NAME_TEMPLATE
 from core.job_state import apply_job_state, apply_job_state_devmode, StateViolation, StageState, normalize_state_updates, validate_job_state_transition
@@ -469,6 +470,7 @@ def _disc_record(disc, db: Session | None = None) -> DiscRecord:
                     order_index=getattr(t, "order_index", None),
                     comment=getattr(t, "comment", None),
                     source_file=getattr(t, "source_file", None),
+                    angle=title_angle(t),
                     segment_map=getattr(t, "segment_map", None),
                     duration=getattr(t, "duration", None),
                     duration_raw=getattr(t, "duration_raw", None),
@@ -1747,7 +1749,10 @@ def _patch_disc_ops_internal(
                 title = (
                     db.query(db_models.DiscTitle)  # type: ignore[attr-defined]
                     .filter(db_models.DiscTitle.source_file == op_id, db_models.DiscTitle.disc_id == disc.id)  # type: ignore
-                    .order_by(db_models.DiscTitle.index.asc().nulls_last())  # type: ignore
+                    .order_by(
+                        db_models.DiscTitle.angle.asc(),  # a bare source file means angle 1 (#904)
+                        db_models.DiscTitle.index.asc().nulls_last(),  # type: ignore
+                    )
                     .first()
                 )
             if not title:
@@ -2440,6 +2445,7 @@ def _disc_record_load_options() -> tuple:
             db_models.DiscTitle.order_index,
             db_models.DiscTitle.comment,
             db_models.DiscTitle.source_file,
+            db_models.DiscTitle.angle,
             db_models.DiscTitle.segment_map,
             db_models.DiscTitle.duration,
             db_models.DiscTitle.duration_raw,
@@ -2991,9 +2997,9 @@ def update_disc_metadata(disc_id: str, payload: DiscMetadataUpdate, db: Session 
             disc.titles.clear()
         except Exception:
             pass
-        payload_by_source: Dict[str, Dict[str, Any]] = {}
+        payload_by_source: Dict[tuple[str, int], Dict[str, Any]] = {}
         new_titles = []
-        seen: set[str] = set()
+        seen: set[tuple[str, int]] = set()
         for idx, t in enumerate(tracks):
             # source_file is required - use track_id or title_id as fallback only (never idx)
             source = t.get("source_file") or t.get("track_id") or t.get("title_id")
@@ -3004,10 +3010,12 @@ def update_disc_metadata(disc_id: str, payload: DiscMetadataUpdate, db: Session 
                 # Skip this track if source_file is missing - don't use idx as fallback
                 continue
             source_key = str(source)
-            if source_key in seen:
+            # Each angle of a playlist is its own title (#904).
+            track_angle = scan_track_angle(t)
+            if (source_key, track_angle) in seen:
                 continue
-            seen.add(source_key)
-            payload_by_source[source_key] = t
+            seen.add((source_key, track_angle))
+            payload_by_source[(source_key, track_angle)] = t
             # Use order_index from payload if provided (frontend sends sorted order),
             # otherwise fall back to array index
             order_idx = t.get("order_index")
@@ -3027,6 +3035,7 @@ def update_disc_metadata(disc_id: str, payload: DiscMetadataUpdate, db: Session 
                     order_index=order_idx,
                     comment=t.get("comment"),
                     source_file=source_key,
+                    angle=track_angle,
                     segment_map=t.get("segment_map"),
                     duration=t.get("duration"),
                     duration_raw=t.get("duration_raw"),
@@ -3055,7 +3064,7 @@ def update_disc_metadata(disc_id: str, payload: DiscMetadataUpdate, db: Session 
 
         new_stream_rows = []
         for title in new_titles:
-            payload = payload_by_source.get(title.source_file) or {}
+            payload = payload_by_source.get(title_key(title)) or {}
             streams = payload.get("streams") or []
             if not streams:
                 new_stream_rows.append(
@@ -3680,6 +3689,7 @@ def finalize_disc(disc_id: str, db: Session = Depends(get_db)):
             "size": getattr(t, "size", None),
             "display_size": getattr(t, "display_size", None),
             "segment_map": getattr(t, "segment_map", None),
+            "angle": title_angle(t),
             "chapters": getattr(t, "chapters", None),
             "streams": stream_map.get(str(getattr(t, "id", None)), None),
             "content": getattr(t, "content", True),

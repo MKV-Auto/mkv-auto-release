@@ -355,11 +355,17 @@ def generate_expected_transfer_prep_output(job, db) -> Dict[str, Any]:
                 disc_titles = db.query(db_models.DiscTitle).filter(
                     db_models.DiscTitle.disc_id == disc_id
                 ).all()
+                kept_source_files = set()
                 for title in disc_titles:
                     # Skip titles with type="ignore" - these are not moved to transient
                     if title.type and str(title.type).strip().lower() == "ignore":
                         if title.source_file:
                             ignored_source_files.add(title.source_file)
+                    elif title.source_file:
+                        kept_source_files.add(title.source_file)
+                # The angles of one playlist share a source file (#904): an
+                # ignored angle must not take a kept angle's file with it.
+                ignored_source_files -= kept_source_files
         except Exception as exc:
             log.warning(f"Error querying ignored titles: {exc}")
         
